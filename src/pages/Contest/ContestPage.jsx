@@ -4,6 +4,9 @@ import {
   Clock,
   ArrowRight,
   CheckCircle2,
+  AlertTriangle,
+  ShieldAlert,
+  MapPin,
 } from 'lucide-react';
 import { contestApi } from '../../api/contest';
 
@@ -15,11 +18,13 @@ export const ContestPage = () => {
   const [problems, setProblems] = useState([]);
   const [leaderboard, setLeaderboard] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [secondsLeft, setSecondsLeft] = useState(null);
 
+  // Initial load + real-time polling (every 3 seconds) for live synchronization
   useEffect(() => {
     let isMounted = true;
 
-    const loadContest = async () => {
+    const fetchState = async (isInitial = false) => {
       try {
         const [ov, lb] = await Promise.all([
           contestApi.getContestOverview(),
@@ -27,32 +32,62 @@ export const ContestPage = () => {
         ]);
 
         if (!isMounted) return;
+
         setOverview(ov);
         setLeaderboard(lb || []);
 
-        const isRoundActive = ov?.currentRound === 2 ? ov?.round2Active : ov?.round1Active;
+        if (ov?.remainingSeconds !== undefined && ov?.remainingSeconds !== null) {
+          setSecondsLeft(ov.remainingSeconds);
+        }
 
-        if (isRoundActive) {
+        const isRoundActive = ov?.currentRound === 2 ? ov?.round2Active : ov?.round1Active;
+        const isEligible = !ov?.isRestricted && !ov?.isDisqualified && !ov?.isEliminated && (!ov?.requireVenueCheck || ov?.isPresent);
+
+        if (isRoundActive && isEligible) {
           const pr = await contestApi.getProblems();
-          if (isMounted) setProblems(pr || []);
+          if (isMounted) setProblems(Array.isArray(pr) ? pr : []);
         } else {
           if (isMounted) setProblems([]);
         }
       } catch (err) {
-        console.error('Contest load error:', err);
+        console.error('Contest sync error:', err);
       } finally {
-        if (isMounted) setLoading(false);
+        if (isInitial && isMounted) setLoading(false);
       }
     };
 
-    loadContest();
+    fetchState(true);
+
+    const pollInterval = setInterval(() => {
+      fetchState(false);
+    }, 3000);
 
     return () => {
       isMounted = false;
+      clearInterval(pollInterval);
     };
   }, []);
 
-  const isRoundActive = overview ? (overview.currentRound === 2 ? overview.round2Active : overview.round1Active) : false;
+  // 1-second local decrement for smooth countdown between polls
+  useEffect(() => {
+    if (secondsLeft === null || secondsLeft <= 0) return;
+
+    const timer = setInterval(() => {
+      setSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, [secondsLeft]);
+
+  const isRoundActive = overview
+    ? (overview.currentRound === 2 ? overview.round2Active : overview.round1Active)
+    : false;
+
+  const isRestricted = Boolean(overview?.isRestricted);
+  const isDisqualified = Boolean(overview?.isDisqualified);
+  const isEliminated = Boolean(overview?.isEliminated);
+  const isVenueCheckBlocked = Boolean(overview?.requireVenueCheck && !overview?.isPresent);
+  const isTimeExpired = Boolean(overview?.isTimeExpired || (secondsLeft === 0 && overview?.roundStartTime));
 
   const filteredProblems = problems.filter((p) => {
     if (difficultyFilter === 'ALL') return true;
@@ -73,7 +108,27 @@ export const ContestPage = () => {
       {/* Editorial Arena Header */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 border-b border-white/5 pb-8">
         <div className="space-y-3">
-          {isRoundActive ? (
+          {isDisqualified ? (
+            <div className="flex items-center gap-3 text-xs font-cinematic uppercase tracking-[0.25em] text-red-400">
+              <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping" />
+              <span>Status: Disqualified // Access Terminated</span>
+            </div>
+          ) : isEliminated ? (
+            <div className="flex items-center gap-3 text-xs font-cinematic uppercase tracking-[0.25em] text-red-400">
+              <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-ping" />
+              <span>Status: Eliminated // Access Terminated</span>
+            </div>
+          ) : isVenueCheckBlocked ? (
+            <div className="flex items-center gap-3 text-xs font-cinematic uppercase tracking-[0.25em] text-amber-400">
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+              <span>Status: Pending Venue Verification</span>
+            </div>
+          ) : isRestricted ? (
+            <div className="flex items-center gap-3 text-xs font-cinematic uppercase tracking-[0.25em] text-red-400">
+              <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+              <span>Restricted // Integrity Violation Flagged</span>
+            </div>
+          ) : isRoundActive ? (
             <div className="flex items-center gap-3 text-xs font-cinematic uppercase tracking-[0.25em] text-metallic-400">
               <span>Round {overview?.currentRound === 2 ? '02 · The Conquest' : '01 · The Search'}</span>
               <span className="w-1.5 h-1.5 rounded-full bg-[#00e575]" />
@@ -95,18 +150,107 @@ export const ContestPage = () => {
         </div>
 
         {/* Live Timer */}
-        <div className="flex items-center gap-4 px-6 py-3 rounded-sm bg-[#070b09] border border-white/5">
-          <Clock className={`w-4 h-4 ${isRoundActive ? 'text-[#00e575]' : 'text-amber-400'}`} />
+        <div className={`flex items-center gap-4 px-6 py-3 rounded-sm bg-[#070b09] border ${
+          isRestricted || isDisqualified || isEliminated
+            ? 'border-red-500/40 text-red-400'
+            : isRoundActive
+            ? 'border-white/5'
+            : 'border-white/5'
+        }`}>
+          <Clock className={`w-4 h-4 ${
+            isRestricted || isDisqualified || isEliminated
+              ? 'text-red-400'
+              : isRoundActive
+              ? 'text-[#00e575]'
+              : 'text-amber-400'
+          }`} />
           <div>
             <span className="text-[10px] font-sans uppercase tracking-[0.2em] text-metallic-500 block">
-              {isRoundActive ? 'Time Remaining' : 'Status'}
+              {isEliminated ? 'Eliminated' : isRestricted ? 'Attempt' : isRoundActive ? 'Time Remaining' : 'Status'}
             </span>
             <span className="text-2xl font-cinematic font-light text-white tracking-widest">
-              {isRoundActive ? formatTimer(overview?.remainingSeconds ?? overview?.roundDurationSeconds) : 'LOCKED'}
+              {isDisqualified || isEliminated
+                ? 'REVOKED'
+                : isRestricted
+                ? 'LOCKED'
+                : isRoundActive
+                ? formatTimer(secondsLeft ?? overview?.remainingSeconds ?? overview?.roundDurationSeconds)
+                : 'LOCKED'}
             </span>
           </div>
         </div>
       </div>
+
+      {/* Security Alert: Restricted Attempt Notice */}
+      {isRestricted && (
+        <div className="p-6 rounded-sm bg-red-950/40 border border-red-500/40 text-red-200 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-2xl">
+          <div className="flex items-start gap-4">
+            <ShieldAlert className="w-8 h-8 text-red-400 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-sm font-cinematic uppercase tracking-[0.2em] text-red-300 font-bold">
+                Security Alert // Quiz Attempt Restricted
+              </h3>
+              <p className="text-xs font-mono text-red-300/80 mt-1 max-w-2xl leading-relaxed">
+                Tab or window switching has been detected during your active quiz ({overview?.switchCount || 1} incident(s) logged).
+                Pursuant to competition integrity policy, problem solving is suspended until authorized by the organizers.
+              </p>
+              <div className="mt-2 text-[10px] font-mono text-red-400/90 uppercase tracking-widest">
+                Action: Report to the venue organizer desk for review and session reactivation.
+              </div>
+            </div>
+          </div>
+          <div className="shrink-0 self-end md:self-center">
+            <span className="px-4 py-2 rounded-sm bg-red-900/60 border border-red-500/50 text-red-200 text-xs font-cinematic uppercase tracking-widest">
+              Awaiting Review
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Elimination Notice */}
+      {isEliminated && (
+        <div className="p-6 rounded-sm bg-red-950/60 border border-red-500 text-red-200 flex items-start gap-4 shadow-2xl">
+          <ShieldAlert className="w-8 h-8 text-red-500 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <h3 className="text-sm font-cinematic uppercase tracking-[0.2em] text-red-300 font-bold">
+              Competition Status // Eliminated
+            </h3>
+            <p className="text-xs font-mono text-red-300/80 leading-relaxed">
+              Your squad has been eliminated from the BitHunt competition ({overview?.eliminatedReason || 'Administrative decision'}). Problem solving and quiz progression have been terminated.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Venue Check Required Notice */}
+      {isVenueCheckBlocked && !isEliminated && (
+        <div className="p-6 rounded-sm bg-amber-950/40 border border-amber-500/40 text-amber-200 flex items-start gap-4 shadow-2xl">
+          <MapPin className="w-8 h-8 text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <h3 className="text-sm font-cinematic uppercase tracking-[0.2em] text-amber-300 font-bold">
+              Venue Attendance Required // Check-in Pending
+            </h3>
+            <p className="text-xs font-mono text-amber-300/80 leading-relaxed">
+              Organizer security policy requires physical venue verification before quiz access is unlocked. Please visit the event registration desk to check in your team.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Disqualification Notice */}
+      {isDisqualified && (
+        <div className="p-6 rounded-sm bg-red-950/60 border border-red-500 text-red-200 flex items-start gap-4 shadow-2xl">
+          <ShieldAlert className="w-8 h-8 text-red-500 shrink-0 mt-0.5" />
+          <div>
+            <h3 className="text-sm font-cinematic uppercase tracking-[0.2em] text-red-300 font-bold">
+              Competition Status // Disqualified
+            </h3>
+            <p className="text-xs font-mono text-red-300/80 mt-1 leading-relaxed">
+              Your account or team has been disqualified from participating in the current round by the competition organizers.
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Navigation Tabs: Problems vs Standings */}
       <div className="flex flex-col sm:flex-row items-center justify-between gap-6 border-b border-white/5 pb-4">
@@ -119,7 +263,7 @@ export const ContestPage = () => {
                 : 'text-metallic-500 hover:text-white'
             }`}
           >
-            <span>Problem Archive ({problems.length})</span>
+            <span>Problems</span>
             {activeTab === 'problems' && (
               <span className="absolute bottom-0 inset-x-0 h-[1px] bg-[#00e575]" />
             )}
@@ -141,7 +285,7 @@ export const ContestPage = () => {
         </div>
 
         {/* Difficulty Filter */}
-        {activeTab === 'problems' && isRoundActive && (
+        {activeTab === 'problems' && isRoundActive && !isRestricted && !isDisqualified && !isEliminated && !isVenueCheckBlocked && (
           <div className="flex items-center gap-3 text-xs font-sans">
             <span className="text-metallic-500 uppercase tracking-wider text-[10px]">Tier:</span>
             {['ALL', 'ALPHA', 'GAMMA', 'OMEGA'].map((tier) => (
@@ -164,7 +308,76 @@ export const ContestPage = () => {
       {/* Tab 1: Problems List */}
       {activeTab === 'problems' && (
         <>
-          {!isRoundActive ? (
+          {isDisqualified ? (
+            <div className="py-20 text-center space-y-4 border-y border-white/5 bg-[#060908]/60 rounded-sm p-8">
+              <div className="w-12 h-12 rounded-full bg-[#060908] border border-red-500/40 mx-auto flex items-center justify-center text-red-500 shadow-lg">
+                <ShieldAlert className="w-6 h-6" />
+              </div>
+              <h3 className="text-2xl font-cinematic font-normal text-white">
+                Arena Inaccessible // Disqualified
+              </h3>
+              <p className="text-xs font-mono text-metallic-400 max-w-lg mx-auto leading-relaxed">
+                Your entry has been flagged and disqualified by the administrators. Contact the technical helpdesk at the venue.
+              </p>
+            </div>
+          ) : isEliminated ? (
+            <div className="py-20 text-center space-y-4 border-y border-white/5 bg-[#060908]/60 rounded-sm p-8">
+              <div className="w-12 h-12 rounded-full bg-[#060908] border border-red-500/40 mx-auto flex items-center justify-center text-red-500 shadow-lg">
+                <ShieldAlert className="w-6 h-6" />
+              </div>
+              <h3 className="text-2xl font-cinematic font-normal text-white">
+                Arena Inaccessible // Squad Eliminated
+              </h3>
+              <p className="text-xs font-mono text-metallic-400 max-w-lg mx-auto leading-relaxed">
+                Your squad has been eliminated from competition rounds. Problem viewing and submissions are disabled.
+              </p>
+            </div>
+          ) : isVenueCheckBlocked ? (
+            <div className="py-20 text-center space-y-4 border-y border-white/5 bg-[#060908]/60 rounded-sm p-8">
+              <div className="w-12 h-12 rounded-full bg-[#060908] border border-amber-500/40 mx-auto flex items-center justify-center text-amber-400 shadow-lg">
+                <MapPin className="w-6 h-6" />
+              </div>
+              <div className="eyebrow-inscriptional text-[10px] text-amber-400">
+                Physical Attendance Verification Required
+              </div>
+              <h3 className="text-2xl font-cinematic font-normal text-white">
+                Venue Attendance Check-In Required
+              </h3>
+              <p className="text-xs font-mono text-metallic-400 max-w-lg mx-auto leading-relaxed">
+                Organizers have enabled venue verification. Please check in at the event registration desk. Once marked present, the quiz will become accessible immediately.
+              </p>
+            </div>
+          ) : isRestricted ? (
+            <div className="py-20 text-center space-y-4 border-y border-white/5 bg-[#060908]/60 rounded-sm p-8">
+              <div className="w-12 h-12 rounded-full bg-[#060908] border border-red-500/40 mx-auto flex items-center justify-center text-red-400 shadow-lg">
+                <AlertTriangle className="w-6 h-6" />
+              </div>
+              <div className="eyebrow-inscriptional text-[10px] text-red-400">
+                Security Interlock Active · Problem Solving Disabled
+              </div>
+              <h3 className="text-2xl font-cinematic font-normal text-white">
+                Quiz Locked Pending Organizer Review
+              </h3>
+              <p className="text-xs font-mono text-metallic-400 max-w-lg mx-auto leading-relaxed">
+                When you navigated away or switched windows, your quiz was locked. Once an organizer confirms your session from the dashboard, this screen will automatically restore your problems and countdown.
+              </p>
+              <div className="pt-2 text-[10px] font-mono text-metallic-500 uppercase tracking-widest">
+                Monitoring Status: <span className="text-red-400 font-bold">LOCKED ({overview?.switchCount || 1} INCIDENT)</span>
+              </div>
+            </div>
+          ) : isTimeExpired ? (
+            <div className="py-20 text-center space-y-4 border-y border-white/5 bg-[#060908]/60 rounded-sm p-8">
+              <div className="w-12 h-12 rounded-full bg-[#060908] border border-amber-500/40 mx-auto flex items-center justify-center text-amber-400 shadow-lg">
+                <Clock className="w-6 h-6" />
+              </div>
+              <h3 className="text-2xl font-cinematic font-normal text-white">
+                Round Time Expired
+              </h3>
+              <p className="text-xs font-mono text-metallic-400 max-w-lg mx-auto leading-relaxed">
+                The allotted time limit for Round {overview?.currentRound || 1} has elapsed. Submissions are no longer accepted for this round.
+              </p>
+            </div>
+          ) : !isRoundActive ? (
             <div className="py-20 text-center space-y-4 border-y border-white/5 bg-[#060908]/60 rounded-sm p-8">
               <div className="w-12 h-12 rounded-full bg-[#060908] border border-amber-500/40 mx-auto flex items-center justify-center text-amber-400 shadow-lg">
                 <Clock className="w-6 h-6" />
@@ -180,16 +393,16 @@ export const ContestPage = () => {
                 The terminal will automatically allow functionality once the organizers initiate the round.
               </p>
               <div className="pt-2 text-[10px] font-mono text-metallic-500 uppercase tracking-widest">
-                System Status: <span className="text-amber-400 font-bold">INACTIVE</span> · Venue Verification Enforced
+                System Status: <span className="text-amber-400 font-bold">INACTIVE</span>
               </div>
             </div>
           ) : filteredProblems.length === 0 ? (
             <div className="py-20 text-center space-y-3 border-y border-white/5 bg-[#060908]/40 rounded-sm p-8">
               <h3 className="text-xl font-cinematic text-white uppercase tracking-wider">
-                No Questions Released Yet
+                No Questions Selected Yet
               </h3>
               <p className="text-xs font-mono text-metallic-400 max-w-md mx-auto">
-                Round {overview?.currentRound || 1} is active, but questions have not yet been deployed to the system by the Tech Team.
+                Round {overview?.currentRound || 1} is live, but no questions have been activated for this round by the organizers yet.
               </p>
             </div>
           ) : (

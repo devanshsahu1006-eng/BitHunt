@@ -6,6 +6,7 @@ import { DoomCursor } from './components/effects/DoomCursor';
 import { ScanlineOverlay } from './components/effects/ScanlineOverlay';
 import { CinematicLoader } from './components/effects/CinematicLoader';
 import { Navbar } from './components/navbar/Navbar';
+import { ProtectedRoute } from './components/common/ProtectedRoute';
 
 // Lazy-loaded routes for 60fps performance and code splitting
 const LandingPage = lazy(() => import('./pages/Landing/LandingPage').then(m => ({ default: m.LandingPage })));
@@ -50,9 +51,30 @@ export default function App() {
                 <Route path="/" element={<LandingPage />} />
                 <Route path="/login" element={<LoginPage />} />
                 <Route path="/register" element={<RegisterPage />} />
-                <Route path="/dashboard" element={<DashboardPage />} />
-                <Route path="/contest" element={<ContestPage />} />
-                <Route path="/contest/problem/:id" element={<ProblemPage />} />
+                <Route
+                  path="/dashboard"
+                  element={
+                    <ProtectedRoute>
+                      <DashboardPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/contest"
+                  element={
+                    <ProtectedRoute>
+                      <ContestPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/contest/problem/:id"
+                  element={
+                    <ProtectedRoute>
+                      <ProblemPage />
+                    </ProtectedRoute>
+                  }
+                />
               </Routes>
             </Suspense>
           </main>

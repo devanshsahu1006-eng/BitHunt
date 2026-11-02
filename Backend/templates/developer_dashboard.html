@@ -1,13 +1,21 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="d-flex justify-content-between align-items-center mb-4">
-    <h2 class="fw-bold mb-0">Developer Control Panel</h2>
+<div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
     <div>
-        <form action="{{ url_for('mark_all_present') }}" method="POST" class="d-inline">
-            <button type="submit" class="btn btn-outline-dark fw-semibold me-2">📍 Mark All Teams Present</button>
+        <h2 class="fw-bold mb-0">Developer Control Panel</h2>
+        <small class="text-muted">BitHunt Real-Time Command & Event Synchronization</small>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+        <form action="{{ url_for('toggle_venue_check') }}" method="POST" class="d-inline">
+            <button type="submit" class="btn btn-{{ 'warning text-dark' if config.require_venue_check else 'outline-secondary' }} fw-semibold">
+                {{ '🔒 Venue Check: REQUIRED' if config.require_venue_check else '🌐 Venue Check: OPTIONAL' }}
+            </button>
         </form>
-        <form action="{{ url_for('advance_all_teams') }}" method="POST" class="d-inline" onsubmit="return confirm('Promote ALL Round 1 teams to Round 2? (Their timers will not start until they click Play).');">
-            <button type="submit" class="btn btn-warning fw-semibold me-2">⏩ Advance All to R2</button>
+        <form action="{{ url_for('mark_all_present') }}" method="POST" class="d-inline">
+            <button type="submit" class="btn btn-outline-dark fw-semibold">📍 Mark All Present</button>
+        </form>
+        <form action="{{ url_for('advance_all_teams') }}" method="POST" class="d-inline" onsubmit="return confirm('Promote ALL Round 1 teams to Round 2?');">
+            <button type="submit" class="btn btn-warning fw-semibold">⏩ Advance All to R2</button>
         </form>
         <a href="{{ url_for('add_question') }}" class="btn btn-success fw-semibold">+ Add Question</a>
     </div>
@@ -47,6 +55,79 @@
                         {{ 'Lock Round 2' if config.round_2_active else 'Unlock Round 2' }}
                     </button>
                 </form>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Flagged & Restricted Participants (Switch Detection Review) -->
+<div class="row mb-4">
+    <div class="col-12">
+        <div class="card border-warning shadow-sm">
+            <div class="card-header bg-warning text-dark d-flex justify-content-between align-items-center">
+                <h5 class="mb-0 fw-bold">🚨 Flagged & Restricted Participants (Switch Detection Review)</h5>
+                <span class="badge bg-dark text-warning">{{ restricted_users|length }} Awaiting Review</span>
+            </div>
+            <div class="card-body p-0">
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead class="table-light">
+                            <tr>
+                                <th>Participant</th>
+                                <th>Team</th>
+                                <th>Switch Count</th>
+                                <th>Last Switch Incident</th>
+                                <th>Attempt Status</th>
+                                <th class="text-end">Organizer Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for user in restricted_users %}
+                            <tr>
+                                <td>
+                                    <div class="fw-bold">{{ user.name }}</div>
+                                    <small class="text-muted">{{ user.email }}</small>
+                                </td>
+                                <td>
+                                    {% if user.team %}
+                                        <span class="badge bg-secondary">{{ user.team.name }}</span>
+                                    {% else %}
+                                        <span class="text-muted">—</span>
+                                    {% endif %}
+                                </td>
+                                <td>
+                                    <span class="badge bg-danger rounded-pill px-2 py-1">
+                                        {{ user.switch_count }} switch{{ 'es' if user.switch_count != 1 else '' }}
+                                    </span>
+                                </td>
+                                <td>
+                                    <div><strong>{{ user.last_switch_at | datetimeformat }}</strong></div>
+                                    <small class="text-muted">{{ user.switch_reason or 'Window blur / tab hidden' }}</small>
+                                </td>
+                                <td>
+                                    <span class="badge bg-danger text-uppercase">RESTRICTED</span>
+                                </td>
+                                <td class="text-end">
+                                    <form action="{{ url_for('allow_continuation', user_id=user.id) }}" method="POST" class="d-inline me-1">
+                                        <button type="submit" class="btn btn-sm btn-success fw-semibold" title="Allow continuation, keep timer & answers">
+                                            ✅ Allow Continuation
+                                        </button>
+                                    </form>
+                                    <form action="{{ url_for('deny_continuation', user_id=user.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Disqualify participant {{ user.name }}?');">
+                                        <button type="submit" class="btn btn-sm btn-outline-danger fw-semibold" title="Disqualify participant">
+                                            🚫 Deny & Disqualify
+                                        </button>
+                                    </form>
+                                </td>
+                            </tr>
+                            {% else %}
+                            <tr>
+                                <td colspan="6" class="text-center text-muted py-3">No flagged participants under review. All active competitors are clear.</td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
             </div>
         </div>
     </div>
@@ -99,17 +180,17 @@
 <div class="row">
     <!-- Registered Teams Table -->
     <div class="col-lg-7 mb-4">
-        <h4 class="mb-3">Registered Teams & Venue Attendance</h4>
+        <h4 class="mb-3">Registered Teams & Status Control</h4>
         <div class="table-responsive bg-white shadow-sm rounded">
             <table class="table table-hover align-middle mb-0">
                 <thead class="table-dark">
                     <tr>
                         <th>Team</th>
-                        <th>Venue Status</th>
+                        <th>Venue</th>
+                        <th>Status</th>
                         <th>Rnd</th>
-                        <th>Timer</th>
-                        <th>Scores (R1/R2)</th>
-                        <th class="text-end">Level</th>
+                        <th>Scores</th>
+                        <th class="text-end">Actions</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -122,33 +203,47 @@
                         <td>
                             <form action="{{ url_for('toggle_presence', team_id=team.id) }}" method="POST" class="d-inline">
                                 {% if team.is_present %}
-                                    <button type="submit" class="btn btn-sm btn-success" title="Click to mark Absent">✅ Present</button>
+                                    <button type="submit" class="btn btn-xs btn-success py-0 px-2" title="Mark Absent">✅ Present</button>
                                 {% else %}
-                                    <button type="submit" class="btn btn-sm btn-outline-danger" title="Click to mark Present">❌ Absent</button>
+                                    <button type="submit" class="btn btn-xs btn-outline-danger py-0 px-2" title="Mark Present">❌ Absent</button>
                                 {% endif %}
                             </form>
+                        </td>
+                        <td>
+                            {% if team.is_eliminated %}
+                                <span class="badge bg-danger">ELIMINATED</span>
+                            {% elif team.is_selected %}
+                                <span class="badge bg-success">SELECTED</span>
+                            {% else %}
+                                <span class="badge bg-info text-dark">ACTIVE</span>
+                            {% endif %}
                         </td>
                         <td>
                             <span class="badge bg-{{ 'primary' if team.current_round == 1 else 'info text-dark' }}">
                                 R{{ team.current_round }}
                             </span>
                         </td>
-                        <td>
-                            {% if team.round_start_time %}
-                                <span class="badge bg-warning text-dark">Started</span>
-                            {% else %}
-                                <span class="badge bg-secondary">Not Started</span>
-                            {% endif %}
-                        </td>
                         <td>{{ team.round_1_score }} / {{ team.round_2_score }}</td>
                         <td class="text-end">
-                            {% if team.current_round == 1 %}
-                            <form action="{{ url_for('advance_team', team_id=team.id) }}" method="POST" class="d-inline">
-                                <button type="submit" class="btn btn-sm btn-primary">Move to R2 ➔</button>
-                            </form>
-                            {% else %}
-                            <span class="badge bg-secondary">In R2</span>
-                            {% endif %}
+                            <div class="btn-group btn-group-sm">
+                                {% if not team.is_eliminated and not team.is_selected %}
+                                    <form action="{{ url_for('select_team', team_id=team.id) }}" method="POST" class="d-inline me-1">
+                                        <button type="submit" class="btn btn-sm btn-outline-success" title="Pass/Select Team">⭐ Select</button>
+                                    </form>
+                                    <form action="{{ url_for('eliminate_team', team_id=team.id) }}" method="POST" class="d-inline me-1" onsubmit="return confirm('Eliminate team {{ team.name }}?');">
+                                        <button type="submit" class="btn btn-sm btn-outline-danger" title="Eliminate Team">❌ Eliminate</button>
+                                    </form>
+                                {% else %}
+                                    <form action="{{ url_for('reset_team_status', team_id=team.id) }}" method="POST" class="d-inline me-1">
+                                        <button type="submit" class="btn btn-sm btn-outline-secondary" title="Reset Status">↺ Reset</button>
+                                    </form>
+                                {% endif %}
+                                {% if team.current_round == 1 and not team.is_eliminated %}
+                                    <form action="{{ url_for('advance_team', team_id=team.id) }}" method="POST" class="d-inline">
+                                        <button type="submit" class="btn btn-sm btn-primary">➔ R2</button>
+                                    </form>
+                                {% endif %}
+                            </div>
                         </td>
                     </tr>
                     {% else %}
@@ -161,14 +256,30 @@
 
     <!-- Questions Table -->
     <div class="col-lg-5 mb-4">
-        <h4 class="mb-3">Hunt Questions</h4>
+        <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-1">
+            <h4 class="mb-0">Hunt Questions</h4>
+            <div class="btn-group btn-group-sm">
+                <form action="{{ url_for('select_all_questions', round_num=1) }}" method="POST" class="d-inline me-1">
+                    <button type="submit" class="btn btn-xs btn-outline-success py-0 px-1">All R1 On</button>
+                </form>
+                <form action="{{ url_for('deselect_all_questions', round_num=1) }}" method="POST" class="d-inline me-1">
+                    <button type="submit" class="btn btn-xs btn-outline-danger py-0 px-1">All R1 Off</button>
+                </form>
+                <form action="{{ url_for('select_all_questions', round_num=2) }}" method="POST" class="d-inline me-1">
+                    <button type="submit" class="btn btn-xs btn-outline-success py-0 px-1">All R2 On</button>
+                </form>
+                <form action="{{ url_for('deselect_all_questions', round_num=2) }}" method="POST" class="d-inline">
+                    <button type="submit" class="btn btn-xs btn-outline-danger py-0 px-1">All R2 Off</button>
+                </form>
+            </div>
+        </div>
         <div class="table-responsive bg-white shadow-sm rounded">
             <table class="table table-hover align-middle mb-0">
                 <thead class="table-primary">
                     <tr>
                         <th>Rnd</th>
+                        <th>Live</th>
                         <th>Content</th>
-                        <th>Ans</th>
                         <th>Pts</th>
                         <th class="text-end">Actions</th>
                     </tr>
@@ -177,18 +288,26 @@
                     {% for q in questions %}
                     <tr>
                         <td><span class="badge bg-dark">R{{ q.round_number }}</span></td>
-                        <td class="text-truncate" style="max-width: 130px;" title="{{ q.content }}">{{ q.content }}</td>
-                        <td><span class="badge bg-success">{{ q.correct_option }}</span></td>
+                        <td>
+                            <form action="{{ url_for('toggle_question_selection', q_id=q.id) }}" method="POST" class="d-inline">
+                                {% if q.is_selected %}
+                                    <button type="submit" class="btn btn-xs btn-success py-0 px-1" title="Click to Exclude from Quiz">Active</button>
+                                {% else %}
+                                    <button type="submit" class="btn btn-xs btn-outline-secondary py-0 px-1" title="Click to Include in Quiz">Excluded</button>
+                                {% endif %}
+                            </form>
+                        </td>
+                        <td class="text-truncate" style="max-width: 120px;" title="{{ q.content }}">{{ q.content }}</td>
                         <td>{{ q.points }}</td>
                         <td class="text-end">
-                            <a href="{{ url_for('edit_question', q_id=q.id) }}" class="btn btn-sm btn-outline-primary me-1">Edit</a>
-                            <form action="{{ url_for('delete_question', q_id=q.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Delete this question permanently?');">
-                                <button type="submit" class="btn btn-sm btn-outline-danger">Del</button>
+                            <a href="{{ url_for('edit_question', q_id=q.id) }}" class="btn btn-sm btn-outline-primary py-0 px-1 me-1">Edit</a>
+                            <form action="{{ url_for('delete_question', q_id=q.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Delete question permanently?');">
+                                <button type="submit" class="btn btn-sm btn-outline-danger py-0 px-1">Del</button>
                             </form>
                         </td>
                     </tr>
                     {% else %}
-                    <tr><td colspan="5" class="text-center text-muted py-3">No questions added yet.</td></tr>
+                    <tr><td colspan="5" class="text-center text-muted py-3">No questions added yet. Use "+ Add Question" above.</td></tr>
                     {% endfor %}
                 </tbody>
             </table>

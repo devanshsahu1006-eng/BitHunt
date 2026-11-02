@@ -1,16 +1,18 @@
-from flask import Flask, render_template, redirect, flash, abort, url_for, request, jsonify
+from flask import Flask, render_template, redirect, flash, abort, url_for, request, jsonify, session
 from flask_bootstrap import Bootstrap5
 from flask_cors import CORS
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
-from sqlalchemy import Integer, String, Text, ForeignKey, Boolean, Float
+from sqlalchemy import Integer, String, Text, ForeignKey, Boolean, Float, inspect, text, func
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user, UserMixin
 from flask_sqlalchemy import SQLAlchemy
 from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
+from itsdangerous import URLSafeTimedSerializer
 import os
 import sys
 import json
 import random
+import datetime
 from time import time
 from dotenv import load_dotenv
 
@@ -44,6 +46,9 @@ class EventConfig(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     round_1_active: Mapped[bool] = mapped_column(Boolean, default=False)
     round_2_active: Mapped[bool] = mapped_column(Boolean, default=False)
+    round_duration_seconds: Mapped[int] = mapped_column(Integer, default=1800)
+    switching_policy: Mapped[str] = mapped_column(String, default="RESTRICT")
+    require_venue_check: Mapped[bool] = mapped_column(Boolean, default=False)
 
 class Team(Base):
     __tablename__ = "teams"
@@ -51,8 +56,14 @@ class Team(Base):
     name: Mapped[str] = mapped_column(String, unique=True)
     leader_id: Mapped[int] = mapped_column(Integer, nullable=True)
 
-    # Venue Attendance Flag (Must be True for the team to play)
+    # Venue Attendance Flag
     is_present: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    # Progression, selection and elimination flags
+    is_eliminated: Mapped[bool] = mapped_column(Boolean, default=False)
+    eliminated_reason: Mapped[str] = mapped_column(String, nullable=True)
+    is_selected: Mapped[bool] = mapped_column(Boolean, default=False)
+    selection_status: Mapped[str] = mapped_column(String, default="ACTIVE") # ACTIVE, SELECTED, ELIMINATED
 
     round_1_score: Mapped[int] = mapped_column(Integer, default=0)
     round_2_score: Mapped[int] = mapped_column(Integer, default=0)
@@ -62,6 +73,10 @@ class Team(Base):
     r2_question_order: Mapped[str] = mapped_column(Text, default="[]")
     current_question_index: Mapped[int] = mapped_column(Integer, default=0)
     round_start_time: Mapped[float] = mapped_column(Float, nullable=True)
+
+    # Attempt state & anti-cheat counters
+    attempt_status: Mapped[str] = mapped_column(String, default="NOT_STARTED")
+    switch_count: Mapped[int] = mapped_column(Integer, default=0)
 
     members: Mapped[list["User"]] = relationship(back_populates="team")
     submissions: Mapped[list["TeamSubmission"]] = relationship(back_populates="team", cascade="all, delete-orphan")
@@ -80,6 +95,12 @@ class User(Base, UserMixin):
     role: Mapped[str] = mapped_column(String, default="participant")
     is_disqualified: Mapped[bool] = mapped_column(Boolean, default=False)
 
+    # Attempt state & anti-cheat tracking
+    attempt_status: Mapped[str] = mapped_column(String, default="NOT_STARTED")
+    switch_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_switch_at: Mapped[float] = mapped_column(Float, nullable=True)
+    switch_reason: Mapped[str] = mapped_column(String, nullable=True)
+
     team_id: Mapped[int] = mapped_column(ForeignKey("teams.id"), nullable=True)
     team: Mapped["Team"] = relationship(back_populates="members")
 
@@ -94,6 +115,7 @@ class Question(Base):
     option_d: Mapped[str] = mapped_column(String)
     correct_option: Mapped[str] = mapped_column(String(1))
     points: Mapped[int] = mapped_column(Integer, default=10)
+    is_selected: Mapped[bool] = mapped_column(Boolean, default=True)
 
 class TeamSubmission(Base):
     __tablename__ = "team_submissions"
@@ -105,6 +127,20 @@ class TeamSubmission(Base):
     is_correct: Mapped[bool] = mapped_column(Boolean)
 
     team: Mapped["Team"] = relationship(back_populates="submissions")
+
+class SwitchEvent(Base):
+    """Timestamped log of participant window/tab switching incidents."""
+    __tablename__ = "switch_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    team_id: Mapped[int] = mapped_column(ForeignKey("teams.id"), nullable=True)
+    round_number: Mapped[int] = mapped_column(Integer, default=1)
+    event_type: Mapped[str] = mapped_column(String, default="visibilitychange")
+    details: Mapped[str] = mapped_column(Text, nullable=True)
+    created_at: Mapped[float] = mapped_column(Float, default=time)
+
+    user: Mapped["User"] = relationship()
+    team: Mapped["Team"] = relationship()
 
 # ------ App Configuration ------ #
 app = Flask(__name__, template_folder=os.path.join(BASE_DIR, "templates"))
@@ -153,80 +189,127 @@ login_manager = LoginManager()
 login_manager.init_app(app)
 login_manager.login_view = "login"
 
+token_serializer = URLSafeTimedSerializer(app.config['SECRET_KEY'])
+
 @login_manager.user_loader
 def load_user(user_id):
     return db.session.get(User, int(user_id))
+
+@app.before_request
+def check_bearer_token():
+    """Authenticates request via Authorization: Bearer <token> for robust cross-origin / refresh auth."""
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        token = auth_header.split(" ", 1)[1].strip()
+        if token and token not in ("null", "undefined"):
+            try:
+                data = token_serializer.loads(token, max_age=86400 * 7) # 7-day token validity
+                uid = data.get("user_id")
+                if uid and (not current_user.is_authenticated or current_user.id != uid):
+                    user = db.session.get(User, uid)
+                    if user and not user.is_disqualified:
+                        login_user(user, remember=True)
+            except Exception:
+                pass
+
+# ------ Jinja Template Filters ------ #
+@app.template_filter('datetimeformat')
+def datetimeformat(value, format='%b %d, %H:%M:%S'):
+    if value is None:
+        return "—"
+    try:
+        dt = datetime.datetime.fromtimestamp(float(value))
+        return dt.strftime(format)
+    except Exception:
+        return "—"
 
 # ------ Helper Functions ------ #
 def get_event_config() -> EventConfig:
     """Retrieves or initializes the singleton EventConfig row."""
     config = db.session.get(EventConfig, 1)
     if not config:
-        config = EventConfig(id=1, round_1_active=False, round_2_active=False)
+        config = EventConfig(
+            id=1,
+            round_1_active=False,
+            round_2_active=False,
+            round_duration_seconds=ROUND_DURATION_SECONDS,
+            switching_policy="RESTRICT",
+        )
         db.session.add(config)
         db.session.commit()
     return config
 
-def seed_questions():
-    """Seed sample MCQ questions for testing if none exist."""
-    count = db.session.execute(db.select(db.func.count(Question.id))).scalar()
-    if count > 0:
-        return
-    sample = [
-        Question(
-            round_number=1,
-            content="What is the time complexity of binary search?",
-            option_a="O(n)", option_b="O(log n)", option_c="O(n log n)", option_d="O(1)",
-            correct_option="B", points=10
-        ),
-        Question(
-            round_number=1,
-            content="Which data structure uses LIFO (Last In First Out)?",
-            option_a="Queue", option_b="Heap", option_c="Stack", option_d="Linked List",
-            correct_option="C", points=10
-        ),
-        Question(
-            round_number=1,
-            content="What does 'DFS' stand for?",
-            option_a="Direct File Search", option_b="Depth First Search",
-            option_c="Dynamic Function Scan", option_d="Data Frame Stack",
-            correct_option="B", points=10
-        ),
-        Question(
-            round_number=2,
-            content="Which sorting algorithm has average case O(n log n) and is in-place?",
-            option_a="Merge Sort", option_b="Quick Sort", option_c="Heap Sort", option_d="Bubble Sort",
-            correct_option="B", points=20
-        ),
-        Question(
-            round_number=2,
-            content="What is the maximum number of edges in a simple graph with n vertices?",
-            option_a="n", option_b="n-1", option_c="n(n-1)/2", option_d="n^2",
-            correct_option="C", points=20
-        ),
-        Question(
-            round_number=2,
-            content="Which algorithm finds the shortest path in a weighted graph with non-negative edges?",
-            option_a="BFS", option_b="DFS", option_c="Dijkstra's", option_d="Bellman-Ford",
-            correct_option="C", points=20
-        ),
-    ]
-    db.session.add_all(sample)
-    db.session.commit()
+def migrate_db():
+    """Ensures database schema contains latest anti-cheat, question selection, and contest progression columns."""
+    try:
+        inspector = inspect(db.engine)
+        existing_tables = inspector.get_table_names()
+
+        # Create any missing tables (e.g. switch_events)
+        Base.metadata.create_all(db.engine)
+
+        with db.engine.connect() as conn:
+            if "users" in existing_tables:
+                user_cols = {col["name"] for col in inspector.get_columns("users")}
+                if "attempt_status" not in user_cols:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN attempt_status VARCHAR DEFAULT 'NOT_STARTED'"))
+                if "switch_count" not in user_cols:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN switch_count INTEGER DEFAULT 0"))
+                if "last_switch_at" not in user_cols:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN last_switch_at REAL"))
+                if "switch_reason" not in user_cols:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN switch_reason VARCHAR"))
+
+            if "teams" in existing_tables:
+                team_cols = {col["name"] for col in inspector.get_columns("teams")}
+                if "attempt_status" not in team_cols:
+                    conn.execute(text("ALTER TABLE teams ADD COLUMN attempt_status VARCHAR DEFAULT 'NOT_STARTED'"))
+                if "switch_count" not in team_cols:
+                    conn.execute(text("ALTER TABLE teams ADD COLUMN switch_count INTEGER DEFAULT 0"))
+                if "is_eliminated" not in team_cols:
+                    conn.execute(text("ALTER TABLE teams ADD COLUMN is_eliminated BOOLEAN DEFAULT 0"))
+                if "eliminated_reason" not in team_cols:
+                    conn.execute(text("ALTER TABLE teams ADD COLUMN eliminated_reason VARCHAR"))
+                if "is_selected" not in team_cols:
+                    conn.execute(text("ALTER TABLE teams ADD COLUMN is_selected BOOLEAN DEFAULT 0"))
+                if "selection_status" not in team_cols:
+                    conn.execute(text("ALTER TABLE teams ADD COLUMN selection_status VARCHAR DEFAULT 'ACTIVE'"))
+
+            if "questions" in existing_tables:
+                q_cols = {col["name"] for col in inspector.get_columns("questions")}
+                if "is_selected" not in q_cols:
+                    conn.execute(text("ALTER TABLE questions ADD COLUMN is_selected BOOLEAN DEFAULT 1"))
+
+            if "event_config" in existing_tables:
+                config_cols = {col["name"] for col in inspector.get_columns("event_config")}
+                if "round_duration_seconds" not in config_cols:
+                    conn.execute(text("ALTER TABLE event_config ADD COLUMN round_duration_seconds INTEGER DEFAULT 1800"))
+                if "switching_policy" not in config_cols:
+                    conn.execute(text("ALTER TABLE event_config ADD COLUMN switching_policy VARCHAR DEFAULT 'RESTRICT'"))
+                if "require_venue_check" not in config_cols:
+                    conn.execute(text("ALTER TABLE event_config ADD COLUMN require_venue_check BOOLEAN DEFAULT 0"))
+
+            conn.commit()
+    except Exception as e:
+        app.logger.warning(f"Schema migration warning: {e}")
 
 with app.app_context():
     os.makedirs(os.path.join(BASE_DIR, 'instance'), exist_ok=True)
     db.create_all()
+    migrate_db()
     get_event_config()
-    seed_questions()
 
 def role_required(*roles):
     def decorator(f):
         @wraps(f)
         def decorated_function(*args, **kwargs):
             if not current_user.is_authenticated:
+                if request.path.startswith("/api/"):
+                    return jsonify({"error": "Not authenticated"}), 401
                 return redirect(url_for('login'))
             if current_user.role not in roles:
+                if request.path.startswith("/api/"):
+                    return jsonify({"error": "Forbidden: unauthorized role"}), 403
                 abort(403)
             return f(*args, **kwargs)
         return decorated_function
@@ -242,9 +325,12 @@ def api_login_required(f):
     return decorated
 
 def start_team_round_session(team: Team, round_num: int):
-    """Called ONLY when a team clicks Play/Start. Shuffles questions and starts their timer."""
+    """Called when a team starts their round. Shuffles selected questions and starts their timer if not already running."""
     questions = db.session.execute(
-        db.select(Question.id).where(Question.round_number == round_num)
+        db.select(Question.id).where(
+            Question.round_number == round_num,
+            Question.is_selected == True
+        )
     ).scalars().all()
 
     shuffled_ids = list(questions)
@@ -257,7 +343,16 @@ def start_team_round_session(team: Team, round_num: int):
 
     team.current_question_index = 0
     team.current_round = round_num
-    team.round_start_time = time() if shuffled_ids else None
+
+    # Preserve start time if session already began
+    if not team.round_start_time and shuffled_ids:
+        team.round_start_time = time()
+
+    team.attempt_status = "IN_PROGRESS"
+    for member in team.members:
+        if member.attempt_status != "DISQUALIFIED":
+            member.attempt_status = "IN_PROGRESS"
+
     db.session.commit()
 
 def promote_team_to_round_2(team: Team):
@@ -266,11 +361,22 @@ def promote_team_to_round_2(team: Team):
     team.r2_question_order = "[]"
     team.current_question_index = 0
     team.round_start_time = None
-    team.is_present = False  # Requires venue attendance re-verification on Round 2 day
+    config = get_event_config()
+    if config.require_venue_check:
+        team.is_present = False  # Requires venue attendance re-verification if enabled
+    else:
+        team.is_present = True
+    team.is_selected = True
+    team.is_eliminated = False
+    team.selection_status = "SELECTED"
+    team.attempt_status = "NOT_STARTED"
 
 def cleanup_team_after_member_leaves(team: Team, leaving_user_id: int):
     remaining_members = [m for m in team.members if m.id != leaving_user_id]
     if not remaining_members:
+        # Delete team's submissions and switch events
+        db.session.execute(db.delete(TeamSubmission).where(TeamSubmission.team_id == team.id))
+        db.session.execute(db.delete(SwitchEvent).where(SwitchEvent.team_id == team.id))
         db.session.delete(team)
     elif team.leader_id == leaving_user_id:
         team.leader_id = remaining_members[0].id
@@ -287,9 +393,19 @@ def user_to_dict(user: User) -> dict:
         "phone": user.phone,
         "role": user.role,
         "is_disqualified": user.is_disqualified,
+        "attemptStatus": user.attempt_status or "NOT_STARTED",
+        "switchCount": user.switch_count or 0,
+        "lastSwitchAt": user.last_switch_at,
+        "switchReason": user.switch_reason,
         "teamId": user.team_id,
         "teamName": team.name if team else None,
-        "college": "IIT Dharwad",  # stored implicitly; extend if you add a college field
+        "isLeader": (team.leader_id == user.id) if (team and team.leader_id) else False,
+        "isTeamEliminated": bool(team.is_eliminated) if team else False,
+        "eliminatedReason": team.eliminated_reason if team else None,
+        "isTeamSelected": bool(team.is_selected) if team else False,
+        "teamSelectionStatus": (team.selection_status or "ACTIVE") if team else "ACTIVE",
+        "isTeamPresent": bool(team.is_present) if team else False,
+        "college": "IIT Dharwad",
     }
 
 # ================================================================
@@ -311,7 +427,12 @@ def api_login():
         return jsonify({"error": "Invalid email or password."}), 401
 
     login_user(user, remember=True)
-    return jsonify({"message": "Login successful.", "user": user_to_dict(user)}), 200
+    token = token_serializer.dumps({"user_id": user.id})
+    return jsonify({
+        "message": "Login successful.",
+        "user": user_to_dict(user),
+        "token": token
+    }), 200
 
 
 @app.route("/api/auth/register", methods=["POST"])
@@ -370,7 +491,12 @@ def api_register():
         db.session.commit()
 
     login_user(new_user, remember=True)
-    return jsonify({"message": "Registration successful.", "user": user_to_dict(new_user)}), 201
+    token = token_serializer.dumps({"user_id": new_user.id})
+    return jsonify({
+        "message": "Registration successful.",
+        "user": user_to_dict(new_user),
+        "token": token
+    }), 201
 
 
 @app.route("/api/auth/me", methods=["GET"])
@@ -383,7 +509,10 @@ def api_me():
 @app.route("/api/auth/logout", methods=["POST"])
 def api_logout():
     logout_user()
-    return jsonify({"message": "Logged out."}), 200
+    session.clear()
+    resp = jsonify({"message": "Logged out."})
+    resp.delete_cookie(app.config.get("SESSION_COOKIE_NAME", "session"))
+    return resp, 200
 
 
 # ---- Dashboard --------------------------------------------------
@@ -394,7 +523,23 @@ def api_dashboard():
     team = db.session.get(Team, current_user.team_id) if current_user.team_id else None
     members = []
     if team:
-        members = [{"id": m.id, "name": m.name, "email": m.email} for m in team.members]
+        members = [
+            {
+                "id": m.id,
+                "name": m.name,
+                "email": m.email,
+                "isDisqualified": m.is_disqualified,
+                "attemptStatus": m.attempt_status
+            } for m in team.members
+        ]
+
+    round_num = team.current_round if team else 1
+    selected_q_count = db.session.execute(
+        db.select(func.count(Question.id)).where(
+            Question.round_number == round_num,
+            Question.is_selected == True
+        )
+    ).scalar() or 0
 
     return jsonify({
         "user": user_to_dict(current_user),
@@ -402,16 +547,24 @@ def api_dashboard():
             "id": team.id,
             "name": team.name,
             "leaderId": team.leader_id,
+            "isLeader": (team.leader_id == current_user.id),
             "isPresent": team.is_present,
+            "isEliminated": bool(team.is_eliminated),
+            "eliminatedReason": team.eliminated_reason,
+            "isSelected": bool(team.is_selected),
+            "selectionStatus": team.selection_status or "ACTIVE",
             "round1Score": team.round_1_score,
             "round2Score": team.round_2_score,
             "totalScore": team.total_score,
             "currentRound": team.current_round,
+            "attemptStatus": team.attempt_status or "NOT_STARTED",
             "members": members,
+            "selectedQuestionCount": selected_q_count,
         } if team else None,
         "config": {
             "round1Active": config.round_1_active,
             "round2Active": config.round_2_active,
+            "requireVenueCheck": config.require_venue_check,
         }
     }), 200
 
@@ -423,43 +576,238 @@ def api_contest_overview():
     config = get_event_config()
     team = db.session.get(Team, current_user.team_id) if current_user.team_id else None
 
+    duration = config.round_duration_seconds or ROUND_DURATION_SECONDS
     remaining_seconds = None
     if team and team.round_start_time:
         elapsed = int(time() - team.round_start_time)
-        remaining_seconds = max(0, ROUND_DURATION_SECONDS - elapsed)
+        remaining_seconds = max(0, duration - elapsed)
+
+    is_restricted = (
+        current_user.attempt_status == "RESTRICTED"
+        or (team is not None and team.attempt_status == "RESTRICTED")
+    )
+    is_disqualified = (
+        current_user.is_disqualified
+        or current_user.attempt_status == "DISQUALIFIED"
+        or (team is not None and team.attempt_status == "DISQUALIFIED")
+    )
+    is_time_expired = (remaining_seconds == 0) if remaining_seconds is not None else False
+
+    round_active = (config.round_2_active if (team and team.current_round == 2) else config.round_1_active)
+
+    round_num = team.current_round if team else 1
+    selected_q_count = db.session.execute(
+        db.select(func.count(Question.id)).where(
+            Question.round_number == round_num,
+            Question.is_selected == True
+        )
+    ).scalar() or 0
 
     return jsonify({
         "title": "BitHunt: The Doomsday Arena",
         "round1Active": config.round_1_active,
         "round2Active": config.round_2_active,
-        "currentRound": team.current_round if team else 1,
+        "isContestActive": round_active,
+        "currentRound": round_num,
         "isPresent": team.is_present if team else False,
+        "requireVenueCheck": bool(config.require_venue_check),
+        "isEliminated": bool(team.is_eliminated) if team else False,
+        "eliminatedReason": team.eliminated_reason if team else None,
+        "isSelected": bool(team.is_selected) if team else False,
+        "selectionStatus": (team.selection_status or "ACTIVE") if team else "ACTIVE",
+        "selectedQuestionCount": selected_q_count,
+        "roundStartTime": team.round_start_time if team else None,
         "remainingSeconds": remaining_seconds,
-        "roundDurationSeconds": ROUND_DURATION_SECONDS,
+        "roundDurationSeconds": duration,
+        "attemptStatus": current_user.attempt_status or (team.attempt_status if team else "NOT_STARTED"),
+        "isRestricted": is_restricted,
+        "isDisqualified": is_disqualified,
+        "isTimeExpired": is_time_expired,
+        "switchCount": current_user.switch_count or 0,
+        "switchReason": current_user.switch_reason,
         "teamScore": team.total_score if team else 0,
+    }), 200
+
+
+@app.route("/api/contest/start", methods=["POST"])
+@api_login_required
+def api_contest_start():
+    if current_user.is_disqualified or current_user.attempt_status == "DISQUALIFIED":
+        return jsonify({"error": "You are disqualified from the competition.", "isDisqualified": True}), 403
+
+    team = db.session.get(Team, current_user.team_id) if current_user.team_id else None
+    if not team:
+        return jsonify({"error": "No team assigned. Join or create a team first."}), 400
+
+    if team.is_eliminated:
+        return jsonify({
+            "error": "Your team has been eliminated from the competition.",
+            "isEliminated": True,
+            "reason": team.eliminated_reason
+        }), 403
+
+    config = get_event_config()
+    if config.require_venue_check and not team.is_present:
+        return jsonify({"error": "Team attendance not verified at the venue.", "isPresent": False}), 403
+
+    round_num = team.current_round
+    if round_num == 1 and not config.round_1_active:
+        return jsonify({"error": "Round 1 is locked by organizers.", "isActive": False}), 403
+    if round_num == 2 and not config.round_2_active:
+        return jsonify({"error": "Round 2 is locked by organizers.", "isActive": False}), 403
+
+    if current_user.attempt_status == "RESTRICTED" or team.attempt_status == "RESTRICTED":
+        return jsonify({
+            "error": "Quiz attempt is restricted due to tab/window switch. Organizer review required.",
+            "isRestricted": True,
+            "switchCount": current_user.switch_count,
+        }), 403
+
+    # Check that questions have been selected by organizers
+    selected_count = db.session.execute(
+        db.select(func.count(Question.id)).where(
+            Question.round_number == round_num,
+            Question.is_selected == True
+        )
+    ).scalar() or 0
+    if selected_count == 0:
+        return jsonify({
+            "error": "No questions have been selected for this round yet by the organizers.",
+            "noQuestions": True
+        }), 400
+
+    # If round not started yet, start session
+    if not team.round_start_time:
+        start_team_round_session(team, round_num)
+    else:
+        team.attempt_status = "IN_PROGRESS"
+        current_user.attempt_status = "IN_PROGRESS"
+        db.session.commit()
+
+    duration = config.round_duration_seconds or ROUND_DURATION_SECONDS
+    elapsed = int(time() - team.round_start_time)
+    remaining_seconds = max(0, duration - elapsed)
+
+    return jsonify({
+        "message": "Round started successfully.",
+        "currentRound": round_num,
+        "roundStartTime": team.round_start_time,
+        "remainingSeconds": remaining_seconds,
+        "roundDurationSeconds": duration,
+        "attemptStatus": "IN_PROGRESS",
+    }), 200
+
+
+@app.route("/api/contest/switch_event", methods=["POST"])
+@api_login_required
+def api_contest_switch_event():
+    data = request.get_json(force=True, silent=True) or {}
+    event_type = data.get("eventType") or "visibilitychange"
+    details = data.get("details") or f"Detected focus shift ({event_type})"
+
+    team = db.session.get(Team, current_user.team_id) if current_user.team_id else None
+    round_num = team.current_round if team else 1
+
+    # Log SwitchEvent
+    ev = SwitchEvent(
+        user_id=current_user.id,
+        team_id=team.id if team else None,
+        round_number=round_num,
+        event_type=event_type,
+        details=details,
+        created_at=time(),
+    )
+    db.session.add(ev)
+
+    current_user.switch_count = (current_user.switch_count or 0) + 1
+    current_user.last_switch_at = time()
+    current_user.switch_reason = details
+    current_user.attempt_status = "RESTRICTED"
+
+    if team:
+        team.switch_count = (team.switch_count or 0) + 1
+        team.attempt_status = "RESTRICTED"
+
+    db.session.commit()
+
+    return jsonify({
+        "status": "RESTRICTED",
+        "message": "Tab/window switch detected. Attempt is restricted pending organizer review.",
+        "switchCount": current_user.switch_count,
+        "lastSwitchAt": current_user.last_switch_at,
+        "switchReason": current_user.switch_reason,
     }), 200
 
 
 @app.route("/api/contest/problems", methods=["GET"])
 @api_login_required
 def api_contest_problems():
+    if current_user.is_disqualified or current_user.attempt_status == "DISQUALIFIED":
+        return jsonify({"error": "You are disqualified.", "isDisqualified": True}), 403
+
     team = db.session.get(Team, current_user.team_id) if current_user.team_id else None
     if not team:
         return jsonify({"error": "No team assigned."}), 400
 
+    if team.is_eliminated:
+        return jsonify({
+            "error": "Your team has been eliminated from the competition.",
+            "isEliminated": True,
+            "reason": team.eliminated_reason
+        }), 403
+
     config = get_event_config()
+    if config.require_venue_check and not team.is_present:
+        return jsonify({"error": "Team attendance not verified at the venue.", "isPresent": False}), 403
+
+    if current_user.attempt_status == "RESTRICTED" or team.attempt_status == "RESTRICTED":
+        return jsonify({
+            "error": "Quiz attempt is locked due to tab/window switch. Organizer review required.",
+            "isRestricted": True,
+            "switchCount": current_user.switch_count,
+        }), 403
+
     round_num = team.current_round
 
     if round_num == 1 and not config.round_1_active:
-        return jsonify({"error": "Round 1 is not active yet."}), 403
+        return jsonify({"error": "Round 1 is not active yet.", "isActive": False}), 403
     if round_num == 2 and not config.round_2_active:
-        return jsonify({"error": "Round 2 is not active yet."}), 403
-    if not team.is_present:
-        return jsonify({"error": "Team attendance not verified."}), 403
+        return jsonify({"error": "Round 2 is not active yet.", "isActive": False}), 403
 
+    duration = config.round_duration_seconds or ROUND_DURATION_SECONDS
+    if not team.round_start_time:
+        start_team_round_session(team, round_num)
+    else:
+        elapsed = int(time() - team.round_start_time)
+        if elapsed >= duration:
+            current_user.attempt_status = "EXPIRED"
+            team.attempt_status = "EXPIRED"
+            db.session.commit()
+            return jsonify({"error": "Time limit exceeded. Round has ended.", "timeExpired": True}), 403
+
+    # Query only explicitly SELECTED questions for this round
     questions = db.session.execute(
-        db.select(Question).where(Question.round_number == round_num)
+        db.select(Question).where(
+            Question.round_number == round_num,
+            Question.is_selected == True
+        )
     ).scalars().all()
+
+    # Order according to team question order if available
+    order_str = team.r1_question_order if round_num == 1 else team.r2_question_order
+    ordered_questions = questions
+    try:
+        order_ids = json.loads(order_str) if order_str else []
+        if order_ids:
+            q_map = {q.id: q for q in questions}
+            ordered = [q_map[qid] for qid in order_ids if qid in q_map]
+            # append any remaining selected questions not yet in order
+            for q in questions:
+                if q not in ordered:
+                    ordered.append(q)
+            ordered_questions = ordered
+    except Exception:
+        pass
 
     return jsonify([{
         "id": q.id,
@@ -473,15 +821,46 @@ def api_contest_problems():
         "points": q.points,
         "roundNumber": q.round_number,
         "difficulty": "Alpha" if q.points <= 10 else "Gamma" if q.points <= 20 else "Omega",
-    } for q in questions]), 200
+    } for q in ordered_questions]), 200
 
 
 @app.route("/api/contest/problems/<int:q_id>", methods=["GET"])
 @api_login_required
 def api_contest_problem_detail(q_id):
+    if current_user.is_disqualified or current_user.attempt_status == "DISQUALIFIED":
+        return jsonify({"error": "You are disqualified.", "isDisqualified": True}), 403
+
+    team = db.session.get(Team, current_user.team_id) if current_user.team_id else None
+    if not team:
+        return jsonify({"error": "No team assigned."}), 400
+
+    if team.is_eliminated:
+        return jsonify({"error": "Your team has been eliminated.", "isEliminated": True}), 403
+
+    config = get_event_config()
+    if config.require_venue_check and not team.is_present:
+        return jsonify({"error": "Team attendance not verified.", "isPresent": False}), 403
+
+    if current_user.attempt_status == "RESTRICTED" or team.attempt_status == "RESTRICTED":
+        return jsonify({
+            "error": "Quiz attempt is locked due to tab/window switch. Organizer review required.",
+            "isRestricted": True,
+            "switchCount": current_user.switch_count,
+        }), 403
+
     q = db.session.get(Question, q_id)
-    if not q:
-        return jsonify({"error": "Question not found."}), 404
+    if not q or not q.is_selected:
+        return jsonify({"error": "Question not found or not currently active."}), 404
+
+    duration = config.round_duration_seconds or ROUND_DURATION_SECONDS
+    if team.round_start_time:
+        elapsed = int(time() - team.round_start_time)
+        if elapsed >= duration:
+            current_user.attempt_status = "EXPIRED"
+            team.attempt_status = "EXPIRED"
+            db.session.commit()
+            return jsonify({"error": "Time limit exceeded. Round has ended.", "timeExpired": True}), 403
+
     return jsonify({
         "id": q.id,
         "code": f"BH-R{q.round_number}-{q.id:02d}",
@@ -499,25 +878,40 @@ def api_contest_problem_detail(q_id):
 @app.route("/api/contest/submit", methods=["POST"])
 @api_login_required
 def api_contest_submit():
-    if current_user.is_disqualified:
-        return jsonify({"error": "You are disqualified."}), 403
+    if current_user.is_disqualified or current_user.attempt_status == "DISQUALIFIED":
+        return jsonify({"error": "You are disqualified.", "isDisqualified": True}), 403
 
-    team = db.session.get(Team, current_user.team_id)
+    team = db.session.get(Team, current_user.team_id) if current_user.team_id else None
     if not team:
         return jsonify({"error": "No team assigned."}), 400
-    if not team.is_present:
-        return jsonify({"error": "Team attendance not verified."}), 403
+
+    if team.is_eliminated:
+        return jsonify({"error": "Your team has been eliminated.", "isEliminated": True}), 403
 
     config = get_event_config()
+    if config.require_venue_check and not team.is_present:
+        return jsonify({"error": "Team attendance not verified.", "isPresent": False}), 403
+
+    if current_user.attempt_status == "RESTRICTED" or team.attempt_status == "RESTRICTED":
+        return jsonify({
+            "error": "Submission rejected: attempt is restricted pending organizer approval.",
+            "isRestricted": True,
+            "switchCount": current_user.switch_count,
+        }), 403
+
     if team.current_round == 1 and not config.round_1_active:
         return jsonify({"error": "Round 1 is not active."}), 403
     if team.current_round == 2 and not config.round_2_active:
         return jsonify({"error": "Round 2 is not active."}), 403
 
-    # Check timer
+    # Check timer deadline
+    duration = config.round_duration_seconds or ROUND_DURATION_SECONDS
     if team.round_start_time:
         elapsed = int(time() - team.round_start_time)
-        if elapsed >= ROUND_DURATION_SECONDS:
+        if elapsed >= duration:
+            current_user.attempt_status = "EXPIRED"
+            team.attempt_status = "EXPIRED"
+            db.session.commit()
             return jsonify({"error": "Time is up! Round ended.", "timeExpired": True}), 400
 
     data = request.get_json(force=True, silent=True) or {}
@@ -528,8 +922,8 @@ def api_contest_submit():
         return jsonify({"error": "questionId and chosenOption (A/B/C/D) are required."}), 400
 
     question = db.session.get(Question, int(question_id))
-    if not question:
-        return jsonify({"error": "Question not found."}), 404
+    if not question or not question.is_selected:
+        return jsonify({"error": "Question not found or inactive."}), 404
 
     # Anti-double-submit
     already = db.session.execute(
@@ -568,6 +962,39 @@ def api_contest_submit():
         "nextQuestionIndex": team.current_question_index,
         "message": "Correct! Points added." if is_correct else "Wrong answer. Moving on.",
     }), 200
+
+
+@app.route("/api/team/leave_event", methods=["POST"])
+@api_login_required
+def api_leave_event():
+    user = db.session.get(User, current_user.id)
+    if not user:
+        return jsonify({"error": "User not found."}), 404
+
+    # Remove or nullify submissions from this user
+    subs = db.session.execute(
+        db.select(TeamSubmission).where(TeamSubmission.submitted_by_user_id == user.id)
+    ).scalars().all()
+    for s in subs:
+        s.submitted_by_user_id = None
+
+    # Delete switch events for this user
+    db.session.execute(
+        db.delete(SwitchEvent).where(SwitchEvent.user_id == user.id)
+    )
+
+    team = user.team
+    if team:
+        cleanup_team_after_member_leaves(team, user.id)
+
+    logout_user()
+    session.clear()
+    db.session.delete(user)
+    db.session.commit()
+
+    resp = jsonify({"message": "Successfully left the event and deleted your account."})
+    resp.delete_cookie(app.config.get("SESSION_COOKIE_NAME", "session"))
+    return resp, 200
 
 
 @app.route("/api/contest/leaderboard", methods=["GET"])
@@ -910,7 +1337,10 @@ def developer_dashboard():
     teams = db.session.execute(db.select(Team)).scalars().all()
     questions = db.session.execute(db.select(Question).order_by(Question.round_number)).scalars().all()
     disqualified_users = db.session.execute(
-        db.select(User).where(User.is_disqualified == True)
+        db.select(User).where((User.is_disqualified == True) | (User.attempt_status == "DISQUALIFIED"))
+    ).scalars().all()
+    restricted_users = db.session.execute(
+        db.select(User).where(User.attempt_status == "RESTRICTED")
     ).scalars().all()
 
     return render_template(
@@ -918,8 +1348,40 @@ def developer_dashboard():
         config=config,
         teams=teams,
         questions=questions,
-        disqualified_users=disqualified_users
+        disqualified_users=disqualified_users,
+        restricted_users=restricted_users,
     )
+
+
+@app.route("/developer/allow_continuation/<int:user_id>", methods=["POST"])
+@role_required("developer")
+def allow_continuation(user_id):
+    user = db.session.get(User, user_id)
+    if user:
+        user.attempt_status = "IN_PROGRESS"
+        if user.team:
+            other_restricted = any(
+                m.attempt_status == "RESTRICTED" for m in user.team.members if m.id != user.id
+            )
+            if not other_restricted:
+                user.team.attempt_status = "IN_PROGRESS"
+        db.session.commit()
+        flash(f"Continuation permitted for participant '{user.name}'. Answers and timer preserved.", "success")
+    return redirect(url_for("developer_dashboard"))
+
+
+@app.route("/developer/deny_continuation/<int:user_id>", methods=["POST"])
+@role_required("developer")
+def deny_continuation(user_id):
+    user = db.session.get(User, user_id)
+    if user:
+        user.attempt_status = "DISQUALIFIED"
+        user.is_disqualified = True
+        if user.team:
+            user.team.attempt_status = "DISQUALIFIED"
+        db.session.commit()
+        flash(f"Continuation denied for participant '{user.name}'. Disqualified.", "danger")
+    return redirect(url_for("developer_dashboard"))
 
 
 @app.route("/developer/toggle_round/<int:round_num>", methods=["POST"])
@@ -936,6 +1398,257 @@ def toggle_round(round_num):
         flash(f"Round 2 is now {state}.", "success" if config.round_2_active else "warning")
     db.session.commit()
     return redirect(url_for("developer_dashboard"))
+
+
+# JSON admin API routes for real-time control
+@app.route("/api/admin/allow_continuation/<int:user_id>", methods=["POST"])
+@role_required("developer")
+def api_admin_allow_continuation(user_id):
+    user = db.session.get(User, user_id)
+    if not user:
+        return jsonify({"error": "User not found."}), 404
+    user.attempt_status = "IN_PROGRESS"
+    if user.team:
+        other_restricted = any(
+            m.attempt_status == "RESTRICTED" for m in user.team.members if m.id != user.id
+        )
+        if not other_restricted:
+            user.team.attempt_status = "IN_PROGRESS"
+    db.session.commit()
+    return jsonify({"message": f"Continuation permitted for {user.name}", "attemptStatus": "IN_PROGRESS"}), 200
+
+
+@app.route("/api/admin/deny_continuation/<int:user_id>", methods=["POST"])
+@role_required("developer")
+def api_admin_deny_continuation(user_id):
+    user = db.session.get(User, user_id)
+    if not user:
+        return jsonify({"error": "User not found."}), 404
+    user.attempt_status = "DISQUALIFIED"
+    user.is_disqualified = True
+    if user.team:
+        user.team.attempt_status = "DISQUALIFIED"
+    db.session.commit()
+    return jsonify({"message": f"Continuation denied for {user.name}", "attemptStatus": "DISQUALIFIED"}), 200
+
+
+@app.route("/api/admin/restricted_participants", methods=["GET"])
+@role_required("developer")
+def api_admin_restricted_participants():
+    config = get_event_config()
+    duration = config.round_duration_seconds or ROUND_DURATION_SECONDS
+    restricted_users = db.session.execute(
+        db.select(User).where(User.attempt_status == "RESTRICTED")
+    ).scalars().all()
+
+    data = []
+    for u in restricted_users:
+        remaining = None
+        if u.team and u.team.round_start_time:
+            elapsed = int(time() - u.team.round_start_time)
+            remaining = max(0, duration - elapsed)
+        data.append({
+            "id": u.id,
+            "name": u.name,
+            "email": u.email,
+            "teamName": u.team.name if u.team else None,
+            "switchCount": u.switch_count or 0,
+            "lastSwitchAt": u.last_switch_at,
+            "switchReason": u.switch_reason,
+            "remainingSeconds": remaining,
+            "attemptStatus": u.attempt_status,
+        })
+    return jsonify(data), 200
+
+
+@app.route("/api/admin/toggle_round/<int:round_num>", methods=["POST"])
+@role_required("developer")
+def api_admin_toggle_round(round_num):
+    config = get_event_config()
+    if round_num == 1:
+        config.round_1_active = not config.round_1_active
+    elif round_num == 2:
+        config.round_2_active = not config.round_2_active
+    db.session.commit()
+    return jsonify({
+        "round1Active": config.round_1_active,
+        "round2Active": config.round_2_active,
+    }), 200
+
+
+@app.route("/developer/toggle_venue_check", methods=["POST"])
+@role_required("developer")
+def toggle_venue_check():
+    config = get_event_config()
+    config.require_venue_check = not config.require_venue_check
+    db.session.commit()
+    status = "ENABLED (Venue Attendance strictly required)" if config.require_venue_check else "DISABLED (Open to all registered teams)"
+    flash(f"Venue Check requirement is now {status}.", "info")
+    return redirect(url_for("developer_dashboard"))
+
+
+@app.route("/api/admin/toggle_venue_check", methods=["POST"])
+@role_required("developer")
+def api_admin_toggle_venue_check():
+    config = get_event_config()
+    config.require_venue_check = not config.require_venue_check
+    db.session.commit()
+    return jsonify({
+        "requireVenueCheck": config.require_venue_check,
+        "message": f"Venue check requirement {'enabled' if config.require_venue_check else 'disabled'}."
+    }), 200
+
+
+@app.route("/developer/toggle_question_selection/<int:q_id>", methods=["POST"])
+@role_required("developer")
+def toggle_question_selection(q_id):
+    q = db.session.get(Question, q_id)
+    if q:
+        q.is_selected = not q.is_selected
+        db.session.commit()
+        status = "Active in Live Quiz" if q.is_selected else "Excluded from Live Quiz"
+        flash(f"Question #{q.id} ({q.content[:30]}...) is now {status}.", "info")
+    return redirect(url_for("developer_dashboard"))
+
+
+@app.route("/api/admin/toggle_question_selection/<int:q_id>", methods=["POST"])
+@role_required("developer")
+def api_admin_toggle_question_selection(q_id):
+    q = db.session.get(Question, q_id)
+    if not q:
+        return jsonify({"error": "Question not found."}), 404
+    q.is_selected = not q.is_selected
+    db.session.commit()
+    return jsonify({
+        "questionId": q.id,
+        "isSelected": q.is_selected,
+        "roundNumber": q.round_number
+    }), 200
+
+
+@app.route("/developer/select_all_questions/<int:round_num>", methods=["POST"])
+@role_required("developer")
+def select_all_questions(round_num):
+    questions = db.session.execute(
+        db.select(Question).where(Question.round_number == round_num)
+    ).scalars().all()
+    for q in questions:
+        q.is_selected = True
+    db.session.commit()
+    flash(f"All questions for Round {round_num} are now ACTIVE.", "success")
+    return redirect(url_for("developer_dashboard"))
+
+
+@app.route("/developer/deselect_all_questions/<int:round_num>", methods=["POST"])
+@role_required("developer")
+def deselect_all_questions(round_num):
+    questions = db.session.execute(
+        db.select(Question).where(Question.round_number == round_num)
+    ).scalars().all()
+    for q in questions:
+        q.is_selected = False
+    db.session.commit()
+    flash(f"All questions for Round {round_num} have been DESELECTED (no questions will appear in quiz).", "warning")
+    return redirect(url_for("developer_dashboard"))
+
+
+@app.route("/developer/select_team/<int:team_id>", methods=["POST"])
+@role_required("developer")
+def select_team(team_id):
+    team = db.session.get(Team, team_id)
+    if team:
+        team.is_selected = True
+        team.is_eliminated = False
+        team.selection_status = "SELECTED"
+        db.session.commit()
+        flash(f"Team '{team.name}' has been marked as SELECTED / PASSED.", "success")
+    return redirect(url_for("developer_dashboard"))
+
+
+@app.route("/api/admin/select_team/<int:team_id>", methods=["POST"])
+@role_required("developer")
+def api_admin_select_team(team_id):
+    team = db.session.get(Team, team_id)
+    if not team:
+        return jsonify({"error": "Team not found."}), 404
+    team.is_selected = True
+    team.is_eliminated = False
+    team.selection_status = "SELECTED"
+    db.session.commit()
+    return jsonify({
+        "teamId": team.id,
+        "isSelected": team.is_selected,
+        "isEliminated": team.is_eliminated,
+        "selectionStatus": team.selection_status
+    }), 200
+
+
+@app.route("/developer/eliminate_team/<int:team_id>", methods=["POST"])
+@role_required("developer")
+def eliminate_team(team_id):
+    team = db.session.get(Team, team_id)
+    if team:
+        team.is_eliminated = True
+        team.is_selected = False
+        team.selection_status = "ELIMINATED"
+        reason = request.form.get("reason") or "Eliminated by event administrators"
+        team.eliminated_reason = reason
+        db.session.commit()
+        flash(f"Team '{team.name}' has been ELIMINATED.", "danger")
+    return redirect(url_for("developer_dashboard"))
+
+
+@app.route("/api/admin/eliminate_team/<int:team_id>", methods=["POST"])
+@role_required("developer")
+def api_admin_eliminate_team(team_id):
+    team = db.session.get(Team, team_id)
+    if not team:
+        return jsonify({"error": "Team not found."}), 404
+    data = request.get_json(force=True, silent=True) or {}
+    team.is_eliminated = True
+    team.is_selected = False
+    team.selection_status = "ELIMINATED"
+    team.eliminated_reason = data.get("reason") or "Eliminated by event administrators"
+    db.session.commit()
+    return jsonify({
+        "teamId": team.id,
+        "isSelected": team.is_selected,
+        "isEliminated": team.is_eliminated,
+        "selectionStatus": team.selection_status
+    }), 200
+
+
+@app.route("/developer/reset_team_status/<int:team_id>", methods=["POST"])
+@role_required("developer")
+def reset_team_status(team_id):
+    team = db.session.get(Team, team_id)
+    if team:
+        team.is_eliminated = False
+        team.is_selected = False
+        team.selection_status = "ACTIVE"
+        team.eliminated_reason = None
+        db.session.commit()
+        flash(f"Team '{team.name}' status has been reset to ACTIVE.", "info")
+    return redirect(url_for("developer_dashboard"))
+
+
+@app.route("/api/admin/reset_team_status/<int:team_id>", methods=["POST"])
+@role_required("developer")
+def api_admin_reset_team_status(team_id):
+    team = db.session.get(Team, team_id)
+    if not team:
+        return jsonify({"error": "Team not found."}), 404
+    team.is_eliminated = False
+    team.is_selected = False
+    team.selection_status = "ACTIVE"
+    team.eliminated_reason = None
+    db.session.commit()
+    return jsonify({
+        "teamId": team.id,
+        "isSelected": team.is_selected,
+        "isEliminated": team.is_eliminated,
+        "selectionStatus": team.selection_status
+    }), 200
 
 
 @app.route("/developer/toggle_presence/<int:team_id>", methods=["POST"])
@@ -967,6 +1680,9 @@ def pardon_user(user_id):
     user = db.session.get(User, user_id)
     if user:
         user.is_disqualified = False
+        user.attempt_status = "IN_PROGRESS" if user.team and user.team.round_start_time else "NOT_STARTED"
+        if user.team:
+            user.team.attempt_status = user.attempt_status
         db.session.commit()
         flash(f"Pardoned {user.name}. They can now resume playing.", "success")
     return redirect(url_for("developer_dashboard"))

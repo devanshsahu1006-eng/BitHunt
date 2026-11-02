@@ -14,35 +14,25 @@ import { apiRequest } from './client';
 
 export const userApi = {
   /**
+   * Get dashboard data including team status and event config
+   * GET /api/dashboard
+   */
+  async getDashboard() {
+    try {
+      return await apiRequest('/api/dashboard');
+    } catch {
+      return null;
+    }
+  },
+
+  /**
    * Get hunter profile
    */
   async getProfile() {
     try {
-      // =========================================================================
-      // BACKEND INTEGRATION POINT:
-      // Replace with Flask call: GET /api/user/profile
-      // =========================================================================
-      return await apiRequest('/api/user/profile');
+      return await apiRequest('/api/dashboard');
     } catch {
-      const stored = localStorage.getItem('bithunt_mock_user');
-      if (stored) {
-        return JSON.parse(stored);
-      }
-      return {
-        id: 'usr_guest_01',
-        name: 'Victor Von Coder',
-        email: 'operative@parsec.iitdh.ac.in',
-        role: 'Hunter Candidate',
-        faction: 'The Strategist',
-        clearanceLevel: 'OMEGA-4',
-        college: 'IIT Dharwad',
-        teamName: 'Parsec Protocol',
-        registrationStatus: 'CONFIRMED',
-        rank: 7,
-        totalScore: 850,
-        solvedProblems: 3,
-        parsecId: 'PARSEC-7-DOOM-0042'
-      };
+      return null;
     }
   },
 

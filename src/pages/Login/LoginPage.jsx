@@ -19,13 +19,12 @@ export const LoginPage = () => {
     setLoading(true);
 
     try {
-      // =========================================================================
-      // BACKEND INTEGRATION POINT
-      // Flask endpoint expected:
-      // POST /api/auth/login
-      // Body: { email, password }
-      // =========================================================================
-      await login(email || 'hunter@earth616.org', password || 'secure_pass');
+      if (!email.trim() || !password) {
+        setError('Please enter your email and password.');
+        setLoading(false);
+        return;
+      }
+      await login(email.trim(), password);
       navigate('/dashboard');
     } catch (err) {
       setError(err.message || 'Access Denied // Authentication failed');
