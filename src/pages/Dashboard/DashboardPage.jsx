@@ -4,6 +4,7 @@ import { ArrowRight, ShieldCheck, ShieldAlert, Sliders, LogOut, UserMinus } from
 import { useAuth } from '../../context/AuthContext';
 import { contestApi } from '../../api/contest';
 import { userApi } from '../../api/user';
+import { TeamPanel } from './TeamPanel';
 
 export const DashboardPage = () => {
   const { user, logout } = useAuth();
@@ -70,6 +71,8 @@ export const DashboardPage = () => {
     : false;
 
   const teamInfo = dashboardData?.team || null;
+  // The signed-in user object is from login time; prefer the live team.
+  const teamName = dashboardData ? teamInfo?.name : user?.teamName;
   const isEliminated = Boolean(overview?.isEliminated || teamInfo?.isEliminated);
   const isSelected = Boolean(overview?.isSelected || teamInfo?.isSelected);
   const teamStatus = teamInfo?.selectionStatus || overview?.selectionStatus || 'ACTIVE';
@@ -128,7 +131,7 @@ export const DashboardPage = () => {
             {user?.name || 'Hunter Candidate'}
           </h1>
           <p className="text-sm font-sans text-metallic-400 tracking-wide">
-            Team: <span className="text-white">{user?.teamName || teamInfo?.name || 'Independent Hunter'}</span> · {user?.college || 'IIT Dharwad'}
+            Team: <span className="text-white">{teamName || 'Independent Hunter'}</span> · {user?.college || 'IIT Dharwad'}
           </p>
         </div>
 
@@ -199,6 +202,8 @@ export const DashboardPage = () => {
         </div>
       )}
 
+      <TeamPanel />
+
       {/* Grid: Profile Dossier & Event Countdown */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
         
@@ -227,7 +232,7 @@ export const DashboardPage = () => {
               </div>
               <div className="flex justify-between py-1 border-b border-white/5">
                 <span className="text-metallic-500 uppercase tracking-wider">Squad</span>
-                <span className="text-[#00e575] font-medium">{user?.teamName || teamInfo?.name || 'Solo Hunter'}</span>
+                <span className="text-[#00e575] font-medium">{teamName || 'Solo Hunter'}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-white/5">
                 <span className="text-metallic-500 uppercase tracking-wider">Selection Status</span>
@@ -393,7 +398,7 @@ export const DashboardPage = () => {
 
             <p className="text-xs font-mono text-metallic-300 leading-relaxed">
               Are you sure you want to leave BitHunt? This action will permanently remove you from team{' '}
-              <span className="text-white font-bold">{user?.teamName || teamInfo?.name || 'your team'}</span>, delete your candidate account from the event, and safely purge your submissions.
+              <span className="text-white font-bold">{teamName || 'your team'}</span>, delete your candidate account from the event, and safely purge your submissions.
             </p>
 
             {leaveError && (

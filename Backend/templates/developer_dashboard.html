@@ -7,19 +7,35 @@
     </div>
     <div class="d-flex flex-wrap gap-2">
         <form action="{{ url_for('toggle_venue_check') }}" method="POST" class="d-inline">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit" class="btn btn-{{ 'warning text-dark' if config.require_venue_check else 'outline-secondary' }} fw-semibold">
                 {{ '🔒 Venue Check: REQUIRED' if config.require_venue_check else '🌐 Venue Check: OPTIONAL' }}
             </button>
         </form>
         <form action="{{ url_for('mark_all_present') }}" method="POST" class="d-inline">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit" class="btn btn-outline-dark fw-semibold">📍 Mark All Present</button>
         </form>
         <form action="{{ url_for('advance_all_teams') }}" method="POST" class="d-inline" onsubmit="return confirm('Promote ALL Round 1 teams to Round 2?');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit" class="btn btn-warning fw-semibold">⏩ Advance All to R2</button>
         </form>
         <a href="{{ url_for('add_question') }}" class="btn btn-success fw-semibold">+ Add Question</a>
+        <a href="{{ url_for('hunt_admin') }}" class="btn btn-primary fw-semibold">QR Clue Hunt</a>
     </div>
 </div>
+
+{% if config.teams_locked or config.round_1_active %}
+<div class="alert alert-secondary d-flex justify-content-between align-items-center">
+    <span>Teams are locked: no joining, inviting or removing members.</span>
+    {% if not config.round_1_active %}
+    <form action="{{ url_for('unlock_teams') }}" method="POST" onsubmit="return confirm('Allow team changes again?');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-sm btn-outline-danger">Unlock teams</button>
+    </form>
+    {% endif %}
+</div>
+{% endif %}
 
 <!-- Master Round Switches -->
 <div class="row mb-4">
@@ -33,6 +49,7 @@
                     </span>
                 </div>
                 <form action="{{ url_for('toggle_round', round_num=1) }}" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-{{ 'danger' if config.round_1_active else 'success' }} fw-semibold">
                         {{ 'Lock Round 1' if config.round_1_active else 'Unlock Round 1' }}
                     </button>
@@ -51,6 +68,7 @@
                     </span>
                 </div>
                 <form action="{{ url_for('toggle_round', round_num=2) }}" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-{{ 'danger' if config.round_2_active else 'success' }} fw-semibold">
                         {{ 'Lock Round 2' if config.round_2_active else 'Unlock Round 2' }}
                     </button>
@@ -109,11 +127,13 @@
                                 </td>
                                 <td class="text-end">
                                     <form action="{{ url_for('allow_continuation', user_id=user.id) }}" method="POST" class="d-inline me-1">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                         <button type="submit" class="btn btn-sm btn-success fw-semibold" title="Allow continuation, keep timer & answers">
                                             ✅ Allow Continuation
                                         </button>
                                     </form>
                                     <form action="{{ url_for('deny_continuation', user_id=user.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Disqualify participant {{ user.name }}?');">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                         <button type="submit" class="btn btn-sm btn-outline-danger fw-semibold" title="Disqualify participant">
                                             🚫 Deny & Disqualify
                                         </button>
@@ -160,6 +180,7 @@
                                 <td>{{ user.team.name if user.team else 'No Team' }}</td>
                                 <td class="text-end">
                                     <form action="{{ url_for('pardon_user', user_id=user.id) }}" method="POST" class="d-inline">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                         <button type="submit" class="btn btn-sm btn-outline-success">Pardon & Restore</button>
                                     </form>
                                 </td>
@@ -202,6 +223,7 @@
                         </td>
                         <td>
                             <form action="{{ url_for('toggle_presence', team_id=team.id) }}" method="POST" class="d-inline">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 {% if team.is_present %}
                                     <button type="submit" class="btn btn-xs btn-success py-0 px-2" title="Mark Absent">✅ Present</button>
                                 {% else %}
@@ -228,18 +250,22 @@
                             <div class="btn-group btn-group-sm">
                                 {% if not team.is_eliminated and not team.is_selected %}
                                     <form action="{{ url_for('select_team', team_id=team.id) }}" method="POST" class="d-inline me-1">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                         <button type="submit" class="btn btn-sm btn-outline-success" title="Pass/Select Team">⭐ Select</button>
                                     </form>
                                     <form action="{{ url_for('eliminate_team', team_id=team.id) }}" method="POST" class="d-inline me-1" onsubmit="return confirm('Eliminate team {{ team.name }}?');">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                         <button type="submit" class="btn btn-sm btn-outline-danger" title="Eliminate Team">❌ Eliminate</button>
                                     </form>
                                 {% else %}
                                     <form action="{{ url_for('reset_team_status', team_id=team.id) }}" method="POST" class="d-inline me-1">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                         <button type="submit" class="btn btn-sm btn-outline-secondary" title="Reset Status">↺ Reset</button>
                                     </form>
                                 {% endif %}
                                 {% if team.current_round == 1 and not team.is_eliminated %}
                                     <form action="{{ url_for('advance_team', team_id=team.id) }}" method="POST" class="d-inline">
+                                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                         <button type="submit" class="btn btn-sm btn-primary">➔ R2</button>
                                     </form>
                                 {% endif %}
@@ -260,15 +286,19 @@
             <h4 class="mb-0">Hunt Questions</h4>
             <div class="btn-group btn-group-sm">
                 <form action="{{ url_for('select_all_questions', round_num=1) }}" method="POST" class="d-inline me-1">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-xs btn-outline-success py-0 px-1">All R1 On</button>
                 </form>
                 <form action="{{ url_for('deselect_all_questions', round_num=1) }}" method="POST" class="d-inline me-1">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-xs btn-outline-danger py-0 px-1">All R1 Off</button>
                 </form>
                 <form action="{{ url_for('select_all_questions', round_num=2) }}" method="POST" class="d-inline me-1">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-xs btn-outline-success py-0 px-1">All R2 On</button>
                 </form>
                 <form action="{{ url_for('deselect_all_questions', round_num=2) }}" method="POST" class="d-inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                     <button type="submit" class="btn btn-xs btn-outline-danger py-0 px-1">All R2 Off</button>
                 </form>
             </div>
@@ -290,6 +320,7 @@
                         <td><span class="badge bg-dark">R{{ q.round_number }}</span></td>
                         <td>
                             <form action="{{ url_for('toggle_question_selection', q_id=q.id) }}" method="POST" class="d-inline">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 {% if q.is_selected %}
                                     <button type="submit" class="btn btn-xs btn-success py-0 px-1" title="Click to Exclude from Quiz">Active</button>
                                 {% else %}
@@ -302,6 +333,7 @@
                         <td class="text-end">
                             <a href="{{ url_for('edit_question', q_id=q.id) }}" class="btn btn-sm btn-outline-primary py-0 px-1 me-1">Edit</a>
                             <form action="{{ url_for('delete_question', q_id=q.id) }}" method="POST" class="d-inline" onsubmit="return confirm('Delete question permanently?');">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 <button type="submit" class="btn btn-sm btn-outline-danger py-0 px-1">Del</button>
                             </form>
                         </td>

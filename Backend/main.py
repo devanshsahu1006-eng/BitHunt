@@ -1,8 +1,9 @@
 from flask import Flask, render_template, redirect, flash, abort, url_for, request, jsonify, session
 from flask_bootstrap import Bootstrap5
 from flask_cors import CORS
+from flask_wtf.csrf import CSRFProtect
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
-from sqlalchemy import Integer, String, Text, ForeignKey, Boolean, Float, inspect, text, func
+from sqlalchemy import Integer, String, Text, ForeignKey, Boolean, Float, UniqueConstraint, inspect, text, func, TypeDecorator
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user, UserMixin
 from flask_sqlalchemy import SQLAlchemy
 from functools import wraps
@@ -31,7 +32,9 @@ ROUND_DURATION_SECONDS = int(os.environ.get("ROUND_DURATION_SECONDS", 1800))
 
 # Allow form.py import from the Backend directory
 sys.path.insert(0, BASE_DIR)
-from form import SignUpForm, LoginForm, DevLoginForm, AddQuestionForm, SubmitMCQForm, JoinTeamForm
+import hunt
+import teams
+from form import SignUpForm, LoginForm, DevLoginForm, AddQuestionForm, JoinTeamForm
 
 # ------ Defining Database ------ #
 class Base(DeclarativeBase):
@@ -49,6 +52,16 @@ class EventConfig(Base):
     round_duration_seconds: Mapped[int] = mapped_column(Integer, default=1800)
     switching_policy: Mapped[str] = mapped_column(String, default="RESTRICT")
     require_venue_check: Mapped[bool] = mapped_column(Boolean, default=False)
+    teams_locked: Mapped[bool] = mapped_column(Boolean, default=False)
+
+class Score(TypeDecorator):
+    """Marks in quarters (a dropped hunt clue is worth 75%); whole numbers read back as int."""
+    impl = Float
+    cache_ok = True
+
+    def process_result_value(self, value, dialect):
+        return int(value) if value is not None and value == int(value) else value
+
 
 class Team(Base):
     __tablename__ = "teams"
@@ -65,8 +78,9 @@ class Team(Base):
     is_selected: Mapped[bool] = mapped_column(Boolean, default=False)
     selection_status: Mapped[str] = mapped_column(String, default="ACTIVE") # ACTIVE, SELECTED, ELIMINATED
 
-    round_1_score: Mapped[int] = mapped_column(Integer, default=0)
-    round_2_score: Mapped[int] = mapped_column(Integer, default=0)
+    round_1_score: Mapped[float] = mapped_column(Score, default=0)
+    hunt_drop_used: Mapped[bool] = mapped_column(Boolean, default=False)
+    round_2_score: Mapped[float] = mapped_column(Score, default=0)
 
     current_round: Mapped[int] = mapped_column(Integer, default=1)
     r1_question_order: Mapped[str] = mapped_column(Text, default="[]")
@@ -102,6 +116,7 @@ class User(Base, UserMixin):
     switch_reason: Mapped[str] = mapped_column(String, nullable=True)
 
     team_id: Mapped[int] = mapped_column(ForeignKey("teams.id"), nullable=True)
+    team_joined_at: Mapped[float] = mapped_column(Float, nullable=True)
     team: Mapped["Team"] = relationship(back_populates="members")
 
 class Question(Base):
@@ -141,6 +156,70 @@ class SwitchEvent(Base):
 
     user: Mapped["User"] = relationship()
     team: Mapped["Team"] = relationship()
+
+class TeamRequest(Base):
+    """A pending join request (to a leader) or invite (to a participant)."""
+    __tablename__ = "team_requests"
+    __table_args__ = (UniqueConstraint("team_id", "user_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    team_id: Mapped[int] = mapped_column(ForeignKey("teams.id"))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    kind: Mapped[str] = mapped_column(String)  # "join" or "invite"
+
+# ------ QR Clue Hunt Models ---- #
+class HuntStation(Base):
+    """A physical checkpoint: a clue that leads to it and the QR code placed there."""
+    __tablename__ = "hunt_stations"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    round_number: Mapped[int] = mapped_column(Integer, default=1)
+    location: Mapped[str] = mapped_column(String)          # organizers only
+    clue: Mapped[str] = mapped_column(Text)
+    topic: Mapped[str] = mapped_column(String)
+    code: Mapped[str] = mapped_column(String, unique=True)  # value inside the QR
+    # Each team is asked this many, picked at random from the station's pool.
+    questions_per_team: Mapped[int] = mapped_column(Integer, default=3)
+
+    questions: Mapped[list["HuntQuestion"]] = relationship(cascade="all, delete-orphan", order_by="HuntQuestion.id")
+
+class HuntQuestion(Base):
+    """Bonus MCQ revealed only after the station's QR is scanned."""
+    __tablename__ = "hunt_questions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    station_id: Mapped[int] = mapped_column(ForeignKey("hunt_stations.id"))
+    content: Mapped[str] = mapped_column(Text)
+    option_a: Mapped[str] = mapped_column(String)
+    option_b: Mapped[str] = mapped_column(String)
+    option_c: Mapped[str] = mapped_column(String)
+    option_d: Mapped[str] = mapped_column(String)
+    correct_option: Mapped[str] = mapped_column(String(1))
+    points: Mapped[int] = mapped_column(Integer, default=5)
+
+class TeamClue(Base):
+    __tablename__ = "team_clues"
+    __table_args__ = (UniqueConstraint("team_id", "station_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    team_id: Mapped[int] = mapped_column(ForeignKey("teams.id"))
+    station_id: Mapped[int] = mapped_column(ForeignKey("hunt_stations.id"))
+    unlocked_by_user_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    unlocked_at: Mapped[float] = mapped_column(Float, default=time)
+    release_label: Mapped[str] = mapped_column(String, nullable=True)  # which coding question
+    question_ids: Mapped[str] = mapped_column(Text, default="[]")      # this team's random pick
+    scanned_by_user_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    scanned_at: Mapped[float] = mapped_column(Float, nullable=True)
+    dropped_at: Mapped[float] = mapped_column(Float, nullable=True)
+    reduced: Mapped[bool] = mapped_column(Boolean, default=False)      # replacement after a drop
+
+    station: Mapped["HuntStation"] = relationship()
+
+class HuntSubmission(Base):
+    __tablename__ = "hunt_submissions"
+    __table_args__ = (UniqueConstraint("team_id", "question_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    team_id: Mapped[int] = mapped_column(ForeignKey("teams.id"))
+    question_id: Mapped[int] = mapped_column(ForeignKey("hunt_questions.id"))
+    user_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    chosen_option: Mapped[str] = mapped_column(String(1))
+    is_correct: Mapped[bool] = mapped_column(Boolean)
 
 # ------ App Configuration ------ #
 app = Flask(__name__, template_folder=os.path.join(BASE_DIR, "templates"))
@@ -184,6 +263,22 @@ if is_production:
     app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", "True").lower() == "true"
 
 db.init_app(app)
+
+# CSRF: forms carry a token; /api/* accepts only requests another website cannot forge.
+app.config["WTF_CSRF_CHECK_DEFAULT"] = False
+csrf = CSRFProtect(app)
+
+@app.before_request
+def csrf_guard():
+    if request.method in ("GET", "HEAD", "OPTIONS", "TRACE"):
+        return None
+    if request.path.startswith("/api/"):
+        # Both of these force a CORS preflight, which unlisted origins fail.
+        if request.is_json or request.headers.get("Authorization", "").startswith("Bearer "):
+            return None
+        return jsonify({"error": "Send this request as JSON."}), 403
+    if app.config.get("WTF_CSRF_ENABLED", True):
+        csrf.protect()
 
 login_manager = LoginManager()
 login_manager.init_app(app)
@@ -288,6 +383,26 @@ def migrate_db():
                     conn.execute(text("ALTER TABLE event_config ADD COLUMN switching_policy VARCHAR DEFAULT 'RESTRICT'"))
                 if "require_venue_check" not in config_cols:
                     conn.execute(text("ALTER TABLE event_config ADD COLUMN require_venue_check BOOLEAN DEFAULT 0"))
+                if "teams_locked" not in config_cols:
+                    conn.execute(text("ALTER TABLE event_config ADD COLUMN teams_locked BOOLEAN DEFAULT FALSE"))
+
+            for table, column, ddl in (
+                ("users", "team_joined_at", "REAL"),
+                ("hunt_stations", "questions_per_team", "INTEGER DEFAULT 3"),
+                ("team_clues", "release_label", "VARCHAR"),
+                ("team_clues", "question_ids", "TEXT DEFAULT '[]'"),
+                ("team_clues", "dropped_at", "REAL"),
+                ("team_clues", "reduced", "BOOLEAN DEFAULT FALSE"),
+                ("teams", "hunt_drop_used", "BOOLEAN DEFAULT FALSE"),
+            ):
+                if table in existing_tables and column not in {c["name"] for c in inspector.get_columns(table)}:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+
+            # SQLite keeps fractions in an INTEGER column; Postgres needs the type changed.
+            if db.engine.dialect.name == "postgresql" and "teams" in existing_tables:
+                for col in inspector.get_columns("teams"):
+                    if col["name"] in ("round_1_score", "round_2_score") and "INT" in str(col["type"]):
+                        conn.execute(text(f"ALTER TABLE teams ALTER COLUMN {col['name']} TYPE DOUBLE PRECISION"))
 
             conn.commit()
     except Exception as e:
@@ -372,14 +487,17 @@ def promote_team_to_round_2(team: Team):
     team.attempt_status = "NOT_STARTED"
 
 def cleanup_team_after_member_leaves(team: Team, leaving_user_id: int):
+    hunt.forget_user(leaving_user_id)
     remaining_members = [m for m in team.members if m.id != leaving_user_id]
     if not remaining_members:
         # Delete team's submissions and switch events
         db.session.execute(db.delete(TeamSubmission).where(TeamSubmission.team_id == team.id))
         db.session.execute(db.delete(SwitchEvent).where(SwitchEvent.team_id == team.id))
+        hunt.forget_team(team.id)
+        teams.forget_team(team.id)
         db.session.delete(team)
     elif team.leader_id == leaving_user_id:
-        team.leader_id = remaining_members[0].id
+        team.leader_id = teams.next_leader(remaining_members).id
 
 # ================================================================
 # JSON HELPER
@@ -446,8 +564,8 @@ def api_register():
     team_name = (data.get("teamName") or data.get("team_name") or "").strip()
 
     # Basic validation
-    if not all([name, email, password, phone, team_name]):
-        return jsonify({"error": "All fields are required: name, email, password, phone, teamName."}), 400
+    if not all([name, email, password, phone]):
+        return jsonify({"error": "Name, email, password and phone are required."}), 400
     if len(phone) != 10 or not phone.isdigit():
         return jsonify({"error": "Phone must be exactly 10 digits."}), 400
     if len(password) <= 8:
@@ -462,38 +580,29 @@ def api_register():
     hashed_password = generate_password_hash(password, method="pbkdf2:sha256", salt_length=8)
     assigned_role = "developer" if email in DEVELOPER_EMAILS else "participant"
 
-    team = None
-    is_new_team = False
     if assigned_role == "participant":
-        team = db.session.execute(db.select(Team).where(Team.name == team_name)).scalar()
-        if team:
-            if len(team.members) >= 4:
-                return jsonify({"error": f"Team '{team_name}' is full (max 4 members)."}), 409
-        else:
-            team = Team(name=team_name)
-            db.session.add(team)
-            db.session.commit()
-            is_new_team = True
+        try:
+            teams.check_can_register(team_name)
+        except teams.TeamError as error:
+            return jsonify({"error": str(error)}), error.status
 
-    new_user = User(
-        name=name,
-        email=email,
-        password=hashed_password,
-        phone=phone,
-        role=assigned_role,
-        team_id=team.id if team else None
-    )
+    new_user = User(name=name, email=email, password=hashed_password, phone=phone, role=assigned_role)
     db.session.add(new_user)
-    db.session.commit()
+    db.session.flush()
 
-    if is_new_team and team:
-        team.leader_id = new_user.id
-        db.session.commit()
+    team_message = ""
+    if assigned_role == "participant" and team_name:
+        try:
+            team_message = " " + teams.create_or_request(new_user, team_name)
+        except teams.TeamError as error:
+            db.session.rollback()
+            return jsonify({"error": str(error)}), error.status
+    db.session.commit()
 
     login_user(new_user, remember=True)
     token = token_serializer.dumps({"user_id": new_user.id})
     return jsonify({
-        "message": "Registration successful.",
+        "message": "Registration successful." + team_message,
         "user": user_to_dict(new_user),
         "token": token
     }), 201
@@ -849,8 +958,12 @@ def api_contest_problem_detail(q_id):
         }), 403
 
     q = db.session.get(Question, q_id)
-    if not q or not q.is_selected:
+    if not q or not q.is_selected or q.round_number != team.current_round:
         return jsonify({"error": "Question not found or not currently active."}), 404
+
+    round_active = config.round_2_active if team.current_round == 2 else config.round_1_active
+    if not round_active:
+        return jsonify({"error": f"Round {team.current_round} is not active.", "isActive": False}), 403
 
     duration = config.round_duration_seconds or ROUND_DURATION_SECONDS
     if team.round_start_time:
@@ -922,7 +1035,7 @@ def api_contest_submit():
         return jsonify({"error": "questionId and chosenOption (A/B/C/D) are required."}), 400
 
     question = db.session.get(Question, int(question_id))
-    if not question or not question.is_selected:
+    if not question or not question.is_selected or question.round_number != team.current_round:
         return jsonify({"error": "Question not found or inactive."}), 404
 
     # Anti-double-submit
@@ -946,13 +1059,11 @@ def api_contest_submit():
     db.session.add(sub)
 
     if is_correct:
-        if team.current_round == 1:
-            team.round_1_score += question.points
-        else:
-            team.round_2_score += question.points
+        hunt.add_score(team, question.points)
 
     team.current_question_index += 1
     db.session.commit()
+
 
     return jsonify({
         "correct": is_correct,
@@ -987,6 +1098,7 @@ def api_leave_event():
     if team:
         cleanup_team_after_member_leaves(team, user.id)
 
+    teams.forget_user(user.id)
     logout_user()
     session.clear()
     db.session.delete(user)
@@ -1072,37 +1184,21 @@ def sign_up():
         hashed_password = generate_password_hash(form.password.data, method="pbkdf2:sha256", salt_length=8)
         assigned_role = "developer" if user_email in DEVELOPER_EMAILS else "participant"
 
-        team_name = form.team_name.data.strip()
-        team = db.session.execute(db.select(Team).where(Team.name == team_name)).scalar()
-        is_new_team = False
-
-        if assigned_role == "participant":
-            if team:
-                if len(team.members) >= 4:
-                    flash(f"Team '{team_name}' is full (Max 4 members). Join another or create a new one.", "danger")
-                    return redirect(url_for("sign_up"))
-            else:
-                team = Team(name=team_name)
-                db.session.add(team)
-                db.session.commit()
-                is_new_team = True
-        else:
-            team = None
-
-        new_user = User(
-            name=form.name.data,
-            email=user_email,
-            password=hashed_password,
-            phone=form.phone.data,
-            role=assigned_role,
-            team_id=team.id if team else None
-        )
-        db.session.add(new_user)
-        db.session.commit()
-
-        if is_new_team and team:
-            team.leader_id = new_user.id
+        team_name = (form.team_name.data or "").strip()
+        new_user = User(name=form.name.data, email=user_email, password=hashed_password,
+                        phone=form.phone.data, role=assigned_role)
+        try:
+            if assigned_role == "participant":
+                teams.check_can_register(team_name)
+            db.session.add(new_user)
+            db.session.flush()
+            if assigned_role == "participant" and team_name:
+                flash(teams.create_or_request(new_user, team_name), "info")
             db.session.commit()
+        except teams.TeamError as error:
+            db.session.rollback()
+            flash(str(error), "danger")
+            return redirect(url_for("sign_up"))
 
         login_user(new_user)
         return redirect(url_for("home"))
@@ -1144,6 +1240,7 @@ def delete_account():
         if user.team:
             cleanup_team_after_member_leaves(user.team, user.id)
 
+        teams.forget_user(user.id)
         logout_user()
         db.session.delete(user)
         db.session.commit()
@@ -1160,173 +1257,39 @@ def participant_dashboard():
     join_form = JoinTeamForm()
 
     if not team and join_form.validate_on_submit():
-        team_name = join_form.team_name.data.strip()
-        target_team = db.session.execute(db.select(Team).where(Team.name == team_name)).scalar()
-        is_new = False
-
-        if target_team:
-            if len(target_team.members) >= 4:
-                flash(f"Team '{team_name}' is full (Max 4 members).", "danger")
-                return redirect(url_for("participant_dashboard"))
-        else:
-            target_team = Team(name=team_name, leader_id=current_user.id)
-            db.session.add(target_team)
-            db.session.commit()
-            is_new = True
-
         user = db.session.get(User, current_user.id)
-        user.team_id = target_team.id
-        db.session.commit()
-        flash(f"{'Created' if is_new else 'Joined'} team '{team_name}'!", "success")
+        try:
+            flash(teams.create_or_request(user, join_form.team_name.data.strip()), "success")
+            db.session.commit()
+        except teams.TeamError as error:
+            db.session.rollback()
+            flash(str(error), "danger")
         return redirect(url_for("participant_dashboard"))
 
     return render_template("participant_dashboard.html", team=team, join_form=join_form, config=config)
 
 
+def run_team_form(action, success):
+    try:
+        action(db.session.get(User, current_user.id))
+        db.session.commit()
+        flash(success, "info")
+    except teams.TeamError as error:
+        db.session.rollback()
+        flash(str(error), "danger")
+    return redirect(url_for("participant_dashboard"))
+
+
 @app.route("/team/leave", methods=["POST"])
 @role_required("participant")
 def leave_team():
-    user = db.session.get(User, current_user.id)
-    if user and user.team:
-        team = user.team
-        team_name = team.name
-        user.team_id = None
-        cleanup_team_after_member_leaves(team, user.id)
-        db.session.commit()
-        flash(f"You have left team '{team_name}'.", "info")
-    return redirect(url_for("participant_dashboard"))
+    return run_team_form(teams.leave, "You have left the team.")
 
 
 @app.route("/team/remove_member/<int:member_id>", methods=["POST"])
 @role_required("participant")
 def remove_member(member_id):
-    team = db.session.get(Team, current_user.team_id)
-    if not team or team.leader_id != current_user.id:
-        abort(403)
-
-    if member_id == current_user.id:
-        flash("Use the 'Leave Team' button to remove yourself.", "warning")
-        return redirect(url_for("participant_dashboard"))
-
-    member = db.session.get(User, member_id)
-    if member and member.team_id == team.id:
-        member.team_id = None
-        db.session.commit()
-        flash(f"Removed {member.name} from the team.", "info")
-    return redirect(url_for("participant_dashboard"))
-
-
-# ----- Gameplay & Anti-Cheat Routes ------- #
-@app.route("/play", methods=["GET", "POST"])
-@role_required("participant")
-def play_round():
-    if current_user.is_disqualified:
-        return render_template("disqualified.html")
-
-    team = db.session.get(Team, current_user.team_id)
-    if not team:
-        flash("You must join or create a team before playing.", "warning")
-        return redirect(url_for("participant_dashboard"))
-
-    if not team.is_present:
-        flash("Access Denied: Your team has not been marked present at the venue by the organizers.", "danger")
-        return redirect(url_for("participant_dashboard"))
-
-    config = get_event_config()
-    if team.current_round == 1 and not config.round_1_active:
-        flash("Round 1 is currently locked by the organizers. Please wait for the round to start.", "warning")
-        return redirect(url_for("participant_dashboard"))
-    if team.current_round == 2 and not config.round_2_active:
-        flash("Round 2 is currently locked by the organizers. Please wait for the round to start.", "warning")
-        return redirect(url_for("participant_dashboard"))
-
-    active_order_str = team.r1_question_order if team.current_round == 1 else team.r2_question_order
-    question_ids = json.loads(active_order_str)
-
-    if not question_ids:
-        start_team_round_session(team, team.current_round)
-        active_order_str = team.r1_question_order if team.current_round == 1 else team.r2_question_order
-        question_ids = json.loads(active_order_str)
-        if not question_ids:
-            flash(f"No questions have been uploaded for Round {team.current_round} yet.", "warning")
-            return redirect(url_for("participant_dashboard"))
-
-    if team.current_question_index >= len(question_ids):
-        return render_template("round_completed.html", team=team, time_expired=False)
-
-    if not team.round_start_time:
-        team.round_start_time = time()
-        db.session.commit()
-
-    elapsed = int(time() - team.round_start_time)
-    remaining_seconds = max(0, ROUND_DURATION_SECONDS - elapsed)
-
-    if remaining_seconds <= 0:
-        team.current_question_index = 99999
-        db.session.commit()
-        flash("Time is up! Your round has automatically ended.", "danger")
-        return render_template("round_completed.html", team=team, time_expired=True)
-
-    current_q_id = question_ids[team.current_question_index]
-    question = db.session.get(Question, current_q_id)
-
-    if not question:
-        team.current_question_index += 1
-        db.session.commit()
-        return redirect(url_for("play_round"))
-
-    form = SubmitMCQForm()
-    form.chosen_option.choices = [
-        ('A', f"A. {question.option_a}"),
-        ('B', f"B. {question.option_b}"),
-        ('C', f"C. {question.option_c}"),
-        ('D', f"D. {question.option_d}")
-    ]
-
-    if form.validate_on_submit():
-        already_submitted = db.session.execute(
-            db.select(TeamSubmission).where(
-                TeamSubmission.team_id == team.id,
-                TeamSubmission.question_id == question.id
-            )
-        ).scalar()
-
-        if already_submitted:
-            flash("A teammate just answered that question! Loaded the next question.", "warning")
-            return redirect(url_for("play_round"))
-
-        selected = form.chosen_option.data
-        is_correct = (selected == question.correct_option)
-
-        sub = TeamSubmission(
-            team_id=team.id,
-            question_id=question.id,
-            submitted_by_user_id=current_user.id,
-            chosen_option=selected,
-            is_correct=is_correct
-        )
-        db.session.add(sub)
-
-        if is_correct:
-            if team.current_round == 1:
-                team.round_1_score += question.points
-            else:
-                team.round_2_score += question.points
-            flash("Correct answer! Points added to team score.", "success")
-        else:
-            flash("Incorrect answer! Moving to the next question.", "danger")
-
-        team.current_question_index += 1
-        db.session.commit()
-        return redirect(url_for("play_round"))
-
-    return render_template(
-        "play.html",
-        question=question,
-        form=form,
-        team=team,
-        remaining_seconds=remaining_seconds
-    )
+    return run_team_form(lambda user: teams.kick(user, member_id), "Member removed.")
 
 
 # ----- Developer / Admin Routes ------- #
@@ -1396,7 +1359,18 @@ def toggle_round(round_num):
         config.round_2_active = not config.round_2_active
         state = "UNLOCKED (Live)" if config.round_2_active else "LOCKED"
         flash(f"Round 2 is now {state}.", "success" if config.round_2_active else "warning")
+    if config.round_1_active or config.round_2_active:
+        config.teams_locked = True
     db.session.commit()
+    return redirect(url_for("developer_dashboard"))
+
+
+@app.route("/developer/unlock_teams", methods=["POST"])
+@role_required("developer")
+def unlock_teams():
+    get_event_config().teams_locked = False
+    db.session.commit()
+    flash("Team changes are open again. Unlocking Round 1 will re-lock them.", "info")
     return redirect(url_for("developer_dashboard"))
 
 
@@ -1469,6 +1443,8 @@ def api_admin_toggle_round(round_num):
         config.round_1_active = not config.round_1_active
     elif round_num == 2:
         config.round_2_active = not config.round_2_active
+    if config.round_1_active or config.round_2_active:
+        config.teams_locked = True
     db.session.commit()
     return jsonify({
         "round1Active": config.round_1_active,
@@ -1812,6 +1788,11 @@ def hidden_dev_gateway():
         else:
             flash("Email not authorized for developer access.", "danger")
     return render_template("dev_gateway.html", form=form)
+
+
+# ----- QR Clue Hunt routes (/api/hunt/*, /developer/hunt) ------ #
+hunt.register_routes(app, sys.modules[__name__])
+teams.register_routes(app, sys.modules[__name__])
 
 
 if __name__ == "__main__":

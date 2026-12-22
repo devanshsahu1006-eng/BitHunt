@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>BitHunt checkpoint QR codes</title>
+    <style>
+        body { font-family: sans-serif; text-align: center; margin: 0; }
+        .card { page-break-after: always; padding: 40px 20px; }
+        .card svg { width: 360px; height: 360px; }
+        .code { font: 700 32px monospace; letter-spacing: 6px; }
+        .note { color: #666; font-size: 12px; margin-top: 40px; }
+    </style>
+</head>
+<body>
+    {% for station, svg in cards %}
+    <div class="card">
+        <h1>BitHunt Checkpoint</h1>
+        {{ svg|safe }}
+        <p>Scan from the Hunt page, or type this code:</p>
+        <p class="code">{{ station.code }}</p>
+        <p class="note">Organizer: place at {{ station.location }} (cut this line off)</p>
+    </div>
+    {% else %}
+    <p>No checkpoints yet.</p>
+    {% endfor %}
+</body>
+</html>

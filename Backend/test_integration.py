@@ -35,6 +35,7 @@ class BitHuntIntegrationTestCase(unittest.TestCase):
             cfg.round_2_active = False
             cfg.round_duration_seconds = 1800
             cfg.require_venue_check = False
+            cfg.teams_locked = False
             db.session.commit()
 
             # Clean test users if any
@@ -76,6 +77,38 @@ class BitHuntIntegrationTestCase(unittest.TestCase):
             for q in qs:
                 db.session.delete(q)
             db.session.commit()
+
+    def test_questions_are_locked_to_the_teams_round(self):
+        with app.app_context():
+            r1, r2 = [
+                Question(round_number=n, content=f"Round {n} - Lock check", option_a="a", option_b="b",
+                         option_c="c", option_d="d", correct_option="A", points=10, is_selected=True)
+                for n in (1, 2)
+            ]
+            db.session.add_all([r1, r2])
+            db.session.commit()
+            r1_id, r2_id = r1.id, r2.id
+
+        res = self.client.post("/api/auth/register", json={
+            "name": "Alice", "email": "alice@iitdh.ac.in", "password": "password123",
+            "phone": "8888888888", "teamName": "CyberDoom"})
+        headers = {"Authorization": f"Bearer {res.get_json()['token']}"}
+        with app.app_context():
+            get_event_config().round_1_active = True
+            db.session.commit()
+
+        # A Round 1 team can neither read nor answer a Round 2 question
+        self.assertEqual(self.client.get(f"/api/contest/problems/{r2_id}", headers=headers).status_code, 404)
+        res = self.client.post("/api/contest/submit", headers=headers,
+                               json={"questionId": r2_id, "chosenOption": "A"})
+        self.assertEqual(res.status_code, 404)
+        self.assertEqual(self.client.get(f"/api/contest/problems/{r1_id}", headers=headers).status_code, 200)
+
+        # Nor can it read a question while its round is locked
+        with app.app_context():
+            get_event_config().round_1_active = False
+            db.session.commit()
+        self.assertEqual(self.client.get(f"/api/contest/problems/{r1_id}", headers=headers).status_code, 403)
 
     def test_full_contest_lifecycle(self):
         # 1. Admin logs in and creates 3 questions: 2 for Round 1 (1 selected, 1 unselected), 1 for Round 2
@@ -144,6 +177,12 @@ class BitHuntIntegrationTestCase(unittest.TestCase):
         self.assertEqual(res2.status_code, 201)
         bob_token = res2.get_json()["token"]
         bob_headers = {"Authorization": f"Bearer {bob_token}"}
+
+        # Bob is not in the team until the leader accepts
+        self.assertIsNone(res2.get_json()["user"]["teamName"])
+        pending = self.client.get("/api/team", headers=alice_headers).get_json()["team"]["joinRequests"]
+        res_accept = self.client.post(f"/api/team/requests/{pending[0]['id']}/accept", headers=alice_headers, json={})
+        self.assertEqual(res_accept.status_code, 200)
 
         # 3. Before Round 1 activation:
         # Team attempts to fetch problems -> Must return 403 (Round locked)

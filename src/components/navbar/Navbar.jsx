@@ -31,6 +31,7 @@ export const Navbar = () => {
     { label: 'The Mandate', href: '/#rules' },
     { label: 'Inquiries', href: '/#faq' },
     { label: 'Arena', href: '/contest' },
+    { label: 'Hunt', href: '/hunt' },
   ];
 
   const handleNavClick = (href) => {

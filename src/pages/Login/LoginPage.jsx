@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Skull, Lock, Mail, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { CyberButton } from '../../components/common/CyberButton';
@@ -12,6 +12,7 @@ export const LoginPage = () => {
   const [loading, setLoading] = useState(false);
   const { login } = useAuth();
   const navigate = useNavigate();
+  const from = useLocation().state?.from;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -25,7 +26,8 @@ export const LoginPage = () => {
         return;
       }
       await login(email.trim(), password);
-      navigate('/dashboard');
+      // Return to the page that asked for login (e.g. a scanned /hunt?code=... link)
+      navigate(from ? `${from.pathname}${from.search}` : '/dashboard');
     } catch (err) {
       setError(err.message || 'Access Denied // Authentication failed');
     } finally {

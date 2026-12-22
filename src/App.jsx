@@ -15,6 +15,7 @@ const RegisterPage = lazy(() => import('./pages/Register/RegisterPage').then(m =
 const DashboardPage = lazy(() => import('./pages/Dashboard/DashboardPage').then(m => ({ default: m.DashboardPage })));
 const ContestPage = lazy(() => import('./pages/Contest/ContestPage').then(m => ({ default: m.ContestPage })));
 const ProblemPage = lazy(() => import('./pages/Problem/ProblemPage').then(m => ({ default: m.ProblemPage })));
+const HuntPage = lazy(() => import('./pages/Hunt/HuntPage').then(m => ({ default: m.HuntPage })));
 
 const RouteFallback = () => (
   <div className="min-h-screen flex items-center justify-center bg-doom-950 text-doom-plasma font-mono text-xs">
@@ -64,6 +65,14 @@ export default function App() {
                   element={
                     <ProtectedRoute>
                       <ContestPage />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/hunt"
+                  element={
+                    <ProtectedRoute>
+                      <HuntPage />
                     </ProtectedRoute>
                   }
                 />

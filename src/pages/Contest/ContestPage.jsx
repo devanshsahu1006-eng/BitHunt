@@ -252,6 +252,18 @@ export const ContestPage = () => {
         </div>
       )}
 
+      {/* QR Clue Hunt entry point */}
+      <button
+        onClick={() => navigate('/hunt')}
+        className="w-full flex items-center justify-between gap-4 px-6 py-4 rounded-sm border border-[#00e575]/30 hover:border-[#00e575] text-left cursor-pointer"
+      >
+        <span className="flex items-center gap-3 text-sm text-white">
+          <MapPin className="w-4 h-4 text-[#00e575]" />
+          Clue Hunt: open the clues the organizers have released to your team
+        </span>
+        <ArrowRight className="w-4 h-4 text-[#00e575]" />
+      </button>
+
       {/* Navigation Tabs: Problems vs Standings */}
       <div className="flex flex-col sm:flex-row items-center justify-between gap-6 border-b border-white/5 pb-4">
         <div className="flex items-center gap-6">

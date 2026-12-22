@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+    <h2 class="fw-bold mb-0">QR Clue Hunt</h2>
+    <div class="d-flex gap-2">
+        <a href="{{ url_for('developer_dashboard') }}" class="btn btn-outline-secondary">Back to dashboard</a>
+        <a href="{{ url_for('hunt_print') }}" target="_blank" class="btn btn-dark">Print QR codes</a>
+    </div>
+</div>
+
+<div class="card border-success shadow-sm mb-4"><div class="card-body">
+    <h5 class="fw-bold">Release a clue (after you verify a coding solution)</h5>
+    <form method="POST" action="{{ url_for('hunt_release') }}" class="row g-2">
+        <input type="hidden" name="csrf_token" value="{{ csrf }}">
+        <div class="col-md-3"><input class="form-control" name="label" placeholder="Coding question, e.g. Q1" required></div>
+        <div class="col-md-6">
+            <select class="form-select" name="target" required>
+                <option value="">Team (and who solved it)</option>
+                {% for t in teams %}
+                <optgroup label="{{ t.name }}">
+                    <option value="{{ t.id }}:">{{ t.name }} (solver not specified)</option>
+                    {% for m in t.members %}<option value="{{ t.id }}:{{ m.id }}">{{ t.name }}, solved by {{ m.name }}</option>{% endfor %}
+                </optgroup>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-3"><button class="btn btn-success w-100">Release clue</button></div>
+    </form>
+</div></div>
+
+{% if log %}
+<div class="table-responsive bg-white shadow-sm rounded mb-4">
+    <table class="table table-sm align-middle mb-0">
+        <thead class="table-dark"><tr><th>Team</th><th>For</th><th>Checkpoint</th><th>Solver</th><th>Released</th><th>Scanned</th><th>Answered</th><th>Points</th></tr></thead>
+        <tbody>
+            {% for r in log %}
+            <tr><td>{{ r.team }}</td><td>{{ r.label }}</td><td>{{ r.location }}{% if r.dropped %} <span class="badge bg-secondary">dropped</span>{% elif r.reduced %} <span class="badge bg-warning text-dark">75%</span>{% endif %}</td><td>{{ r.solver }}</td>
+                <td>{{ r.released|datetimeformat('%H:%M:%S') }}</td><td>{{ r.scanned|datetimeformat('%H:%M:%S') }}</td>
+                <td>{{ r.answered }}/{{ r.asked }}</td><td>{{ r.points }}</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endif %}
+
+<div class="card shadow-sm mb-4"><div class="card-body">
+    <h5 class="fw-bold">New checkpoint</h5>
+    <form method="POST" action="{{ url_for('hunt_add_station') }}" class="row g-2">
+        <input type="hidden" name="csrf_token" value="{{ csrf }}">
+        <div class="col-md-6"><input class="form-control" name="location" placeholder="Where the QR is placed (only organizers see this)" required></div>
+        <div class="col-md-6"><input class="form-control" name="topic" placeholder="Question topic, e.g. Recursion" required></div>
+        <div class="col-12"><textarea class="form-control" name="clue" rows="2" placeholder="Clue the teammates will see" required></textarea></div>
+        <div class="col-md-5">
+            <select class="form-select" name="round_number"><option value="1">Round 1</option><option value="2">Round 2</option></select>
+        </div>
+        <div class="col-md-4"><div class="input-group"><span class="input-group-text">Questions per team</span><input class="form-control" type="number" name="questions_per_team" min="1" value="3" required></div></div>
+        <div class="col-md-3"><button class="btn btn-success w-100">Add checkpoint</button></div>
+    </form>
+</div></div>
+
+{% for s in stations %}
+<div class="card shadow-sm mb-3">
+    <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <div>
+            <strong>{{ s.location }}</strong>
+            <span class="badge bg-secondary">Round {{ s.round_number }}</span>
+            <span class="badge bg-info text-dark">{{ s.topic }}</span>
+            <span class="badge bg-{{ 'success' if s.questions|length >= s.questions_per_team else 'warning text-dark' }}">{{ s.questions|length }} in pool, {{ s.questions_per_team }} asked per team{{ '' if s.questions|length >= s.questions_per_team else ' - add more before it can be released' }}</span>
+        </div>
+        <form method="POST" action="{{ url_for('hunt_delete_station', station_id=s.id) }}" onsubmit="return confirm('Delete this checkpoint, its questions and team progress on it?');">
+            <input type="hidden" name="csrf_token" value="{{ csrf }}">
+            <button class="btn btn-sm btn-outline-danger">Delete</button>
+        </form>
+    </div>
+    <div class="card-body">
+        <p class="mb-1"><b>Clue:</b> {{ s.clue }}</p>
+        <p class="mb-2 text-muted small">
+            QR code value: <code>{{ s.code }}</code>
+        </p>
+        <ol>
+            {% for q in s.questions %}
+            <li>{{ q.content }} <span class="text-muted">(A: {{ q.option_a }} | B: {{ q.option_b }} | C: {{ q.option_c }} | D: {{ q.option_d }}; answer {{ q.correct_option }}, {{ q.points }} pts)</span></li>
+            {% endfor %}
+        </ol>
+        <details>
+            <summary class="fw-semibold">Add a question</summary>
+            <form method="POST" action="{{ url_for('hunt_add_question', station_id=s.id) }}" class="row g-2 mt-1">
+                <input type="hidden" name="csrf_token" value="{{ csrf }}">
+                <div class="col-12"><textarea class="form-control" name="content" rows="2" placeholder="Question" required></textarea></div>
+                {% for letter in 'abcd' %}
+                <div class="col-md-6"><input class="form-control" name="option_{{ letter }}" placeholder="Option {{ letter|upper }}" required></div>
+                {% endfor %}
+                <div class="col-md-4"><select class="form-select" name="correct_option">{% for l in 'ABCD' %}<option value="{{ l }}">Correct: {{ l }}</option>{% endfor %}</select></div>
+                <div class="col-md-4"><input class="form-control" type="number" name="points" min="0" value="5" required></div>
+                <div class="col-md-4"><button class="btn btn-primary w-100">Save question</button></div>
+            </form>
+        </details>
+    </div>
+</div>
+{% else %}
+<p class="text-muted">No checkpoints yet.</p>
+{% endfor %}
+{% endblock %}

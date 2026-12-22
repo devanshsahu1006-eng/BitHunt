@@ -26,7 +26,7 @@ import argparse
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE_DIR)
 
-from main import app, db, User, Team, TeamSubmission, SwitchEvent, Question, EventConfig
+from main import app, db, User, Team, TeamSubmission, SwitchEvent, Question, EventConfig, TeamRequest, TeamClue, HuntSubmission
 
 def inspect_database():
     with app.app_context():
@@ -66,6 +66,8 @@ def execute_cleanup():
         deleted_subs = db.session.execute(db.delete(TeamSubmission)).rowcount
         # 2. Delete dependent switch events
         deleted_switches = db.session.execute(db.delete(SwitchEvent)).rowcount
+        for model in (TeamRequest, TeamClue, HuntSubmission):
+            db.session.execute(db.delete(model))
         # 3. Delete users
         deleted_users = db.session.execute(db.delete(User)).rowcount
         # 4. Delete teams

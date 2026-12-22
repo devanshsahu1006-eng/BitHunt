@@ -153,11 +153,10 @@ export const RegisterPage = () => {
               <div className="space-y-1.5">
                 <label className="text-xs font-mono text-metallic-300 uppercase flex items-center gap-1.5">
                   <Users className="w-3.5 h-3.5 text-doom-plasma" />
-                  <span>Squad Name</span>
+                  <span>Squad Name (optional)</span>
                 </label>
                 <input
                   type="text"
-                  required
                   name="teamName"
                   value={formData.teamName}
                   onChange={handleChange}
@@ -166,6 +165,10 @@ export const RegisterPage = () => {
                 />
               </div>
             </div>
+
+            <p className="text-[11px] font-mono text-metallic-400">
+              New name: you create the team. Existing name: its leader gets your join request. Blank: wait for an invite.
+            </p>
 
             <CyberButton
               type="submit"

@@ -26,12 +26,12 @@ class SignUpForm(FlaskForm):
     password = PasswordField(label="Password", validators=[DataRequired(message="Please enter a password."), PasswordSize()])
     confirm = PasswordField(label="Confirm Password", validators=[DataRequired(message="Please confirm your password."), EqualTo(fieldname="password", message="Passwords must match.")])
     phone = TelField(label="Phone No.", validators=[DataRequired(message="Phone number is required."), PhoneNumberValidator()])
-    team_name = StringField(label="Team Name", validators=[DataRequired(message="Please provide a team name to join or create.")])
+    team_name = StringField(label="Team Name (new name creates a team, existing name asks its leader, blank to wait for an invite)")
     submit = SubmitField("Register")
 
 class JoinTeamForm(FlaskForm):
-    team_name = StringField(label="Enter Team Name to Join or Create", validators=[DataRequired()])
-    submit = SubmitField("Join / Create Team")
+    team_name = StringField(label="Team name", validators=[DataRequired()])
+    submit = SubmitField("Request to Join / Create Team")
 
 class LoginForm(FlaskForm):
     email = EmailField(label="Enter Email", validators=[DataRequired(message="Email is required."), Email(message="Please enter a valid email.")])
